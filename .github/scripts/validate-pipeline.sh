@@ -121,3 +121,5 @@ bash -n .github/scripts/request-codex-review.sh
 bash .github/scripts/test-codex-request.sh
 bash -n .github/scripts/open-pipeline-pr.sh
 bash .github/scripts/test-pr-create.sh
+bash -n .github/scripts/correction-progress.sh
+bash .github/scripts/test-correction-progress.sh

@@ -7,7 +7,7 @@ name: Claude Code
 #   @claude on an issue  -> Claude implements on a claude/issue-N-* branch
 #                        -> this workflow opens ONE pull request for it
 #                        -> Claude Code Review + Codex review run
-#                        -> claude-autofix.yml corrects findings (max 3 rounds)
+#                        -> claude-autofix.yml corrects findings (while they make progress)
 #
 # Nothing in the pipeline merges or deploys. See .github/AUTOMATION.md.
 
@@ -411,7 +411,7 @@ jobs:
             echo "Closes #$NUMBER"
             echo
             echo "Implemented by Claude from issue #$NUMBER. Claude Code Review and Codex review this PR;"
-            echo "actionable findings are corrected automatically for up to 3 rounds."
+            echo "actionable findings are corrected automatically for as long as the corrections make progress."
             echo "**This PR is never merged automatically** — a human must review and merge it."
             if [ -n "$summary" ]; then echo; echo "### Summary"; echo; echo "$summary"; fi
           } > pr.md
