@@ -278,6 +278,31 @@ printf '{"headRefOid":"bbb","headRefName":"claude/issue-3-x"}' > "$MOCK/pr_7.jso
 run_step "$CLAUDE" claude "Ask for clarification, or open the pull request"
 check "no new commits: no Codex request" "" "$(output codex_pr)"
 
+echo "== no early-exit readers in pipelines (SIGPIPE regression, Codex on 9dfb6e5)"
+# Under pipefail (scripts, and GitHub's default bash for run steps), a reader
+# that quits early makes the writer fail with SIGPIPE, turning a match into a
+# miss. Read the whole output first instead (a variable, awk, tail).
+early_exit_audit() {
+  ruby -ryaml -e '
+    bad = /\|\s*(grep\s+-[A-Za-z]*[qm]|head\b|sed\s+-n\s*\S*q\b)/
+    ARGV.each do |f|
+      n = File.basename(f)
+      if f.end_with?(".yml")
+        YAML.load_file(f)["jobs"].each do |jn, j|
+          (j["steps"] || []).each do |st|
+            st["run"].to_s.each_line { |l| puts "#{n} #{jn} (#{st["name"]}): #{l.strip}" if l =~ bad && l !~ /^\s*#/ }
+          end
+        end
+      else
+        File.readlines(f).each_with_index { |l, i| puts "#{n}:#{i + 1}: #{l.strip}" if l =~ bad && l !~ /^\s*#/ }
+      end
+    end' "$@" 2>&1 || echo "early-exit audit crashed"
+}
+check "no grep -q/-m, head or sed q after a pipe in pipeline code" "" \
+  "$(early_exit_audit "$WF"/*.yml "$HERE/claude-usage.sh" "$HERE/request-codex-review.sh")"
+check "the audit detects the pattern" "x.sh:1: gh api x | grep -qF y" \
+  "$(printf 'gh api x | grep -qF y\n' > "$TMP/x.sh"; early_exit_audit "$TMP/x.sh")"
+
 echo "== static regressions"
 check "issue titles count as @claude mentions (Codex)" yes "$(ruby -ryaml -e 'y=YAML.load_file(ARGV[0]); s=y["jobs"]["route"]["steps"].find{|x| x["id"]=="decide"}; puts s["env"]["COMMENT_BODY"].include?("github.event.issue.title") ? "yes" : "no"' "$CLAUDE")"
 check "review TASK keeps the PR number (YAML ' #' truncation)" yes "$(ruby -ryaml -e 'y=YAML.load_file(ARGV[0]); s=y["jobs"]["claude-review"]["steps"].find{|x| x["name"]=="Usage-limit pause or outcome report"}; puts s["env"]["TASK"].include?("PR #${{") ? "yes" : "no"' "$REVIEW")"

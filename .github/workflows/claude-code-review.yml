@@ -174,7 +174,7 @@ jobs:
                 | gh api "repos/$GITHUB_REPOSITORY/pulls/$PR_NUMBER/comments" --input - --silent 2>/dev/null; then
               posted=$((posted + 1))
             else
-              printf -- '- `%s:%s` %s\n' "$path" "$line" "$(jq -r .body <<<"$f" | head -c 1000)" >> unplaced.md
+              printf -- '- `%s:%s` %s\n' "$path" "$line" "$(jq -r '.body[:1000]' <<<"$f")" >> unplaced.md
             fi
           done < <(printf '%s' "$RESULT" | jq -c '.findings[]')
 

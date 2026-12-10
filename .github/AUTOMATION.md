@@ -73,7 +73,10 @@ progress), the pipeline asks for a new review by commenting `@codex review`.
   reads and failure reports, uses `GITHUB_TOKEN`. `test-workflow-steps.sh` enforces this confinement.
 - **No duplicates.** One request per PR commit. Nothing is posted if a request for the current head
   already exists (from someone with write access, or the token's user), or if Codex has already
-  reviewed that commit.
+  reviewed that commit. Lookups read the whole API response before searching it. A reader that stops
+  early (`grep -q`, `head`) would make `gh` fail with SIGPIPE under `pipefail` and turn a match into a
+  miss. A failed lookup stops the step instead of posting. `test-workflow-steps.sh` bans that pattern
+  in all pipeline code.
 - **No loops.** Unlike `GITHUB_TOKEN` comments, a comment made with a personal token starts workflows.
   Each request carries `<!-- claude-pipeline:codex-request sha=… -->`, and `claude.yml` ignores
   comments with that marker, so a request can never start a Claude run, even on an item waiting for

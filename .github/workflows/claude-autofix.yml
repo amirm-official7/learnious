@@ -158,7 +158,7 @@ jobs:
             if [ "$MODE" = "clarification" ] && [ "$USAGE_RETRY" != "true" ]; then
               waiting=false
               for n in "$PR_NUMBER" $issue_number $SOURCE_NUMBER; do
-                if gh api "repos/$REPO/issues/$n" --jq '[.labels[].name] | index(env.AWAITING_LABEL) != null' | grep -qx true; then waiting=true; fi
+                if [ "$(gh api "repos/$REPO/issues/$n" --jq '[.labels[].name] | index(env.AWAITING_LABEL) != null')" = true ]; then waiting=true; fi
               done
               [ "$waiting" = "true" ] || stop "The answer was already handled by an earlier run."
             fi

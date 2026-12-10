@@ -13,6 +13,10 @@
 # marker that claude.yml ignores, so it never starts a Claude run (comments made
 # with a personal token do trigger workflows, unlike GITHUB_TOKEN ones).
 #
+# Lookups read the whole API response into a variable before searching it.
+# Never pipe gh into an early-exit reader (grep -q, head): with pipefail, gh's
+# SIGPIPE turns a match into "not found", and a duplicate would be posted.
+#
 # Exit status: 0 when a request was posted or not needed, 1 when the token is
 # missing, invalid or lacks permission (reported as an error annotation, in the
 # job summary and once per PR as a comment).
@@ -29,9 +33,11 @@ report() {  # kind message
   echo "::error title=Codex review not requested::$msg"
   [ -n "${GITHUB_STEP_SUMMARY:-}" ] && printf '### Codex review not requested\n\n%s\n' "$msg" >> "$GITHUB_STEP_SUMMARY"
   # One comment per PR and kind, posted with GITHUB_TOKEN (never the secret).
-  if ! gh api --paginate "repos/$REPO/issues/$PR_NUMBER/comments?per_page=100" \
-       --jq ".[] | select(.user.login == \"github-actions[bot]\") | .body" 2>/dev/null \
-       | grep -qF "$ERROR_MARKER kind=$kind -->"; then
+  # If the comments cannot be read, do not comment (it might be a repeat).
+  local bodies
+  if bodies=$(gh api --paginate "repos/$REPO/issues/$PR_NUMBER/comments?per_page=100" \
+       --jq ".[] | select(.user.login == \"github-actions[bot]\") | .body" 2>/dev/null) \
+     && ! grep -qF -- "$ERROR_MARKER kind=$kind -->" <<<"$bodies"; then
     printf '%s kind=%s -->\n**Codex review not requested:** %s\n\nClaude Code Review and the rest of the pipeline continue. [Run](%s)\n' \
       "$ERROR_MARKER" "$kind" "$msg" "${RUN_URL:-}" > "${RUNNER_TEMP:-/tmp}/codex-error.md"
     gh pr comment "$PR_NUMBER" -R "$REPO" --body-file "${RUNNER_TEMP:-/tmp}/codex-error.md" >/dev/null || true
@@ -43,14 +49,16 @@ head=$(gh pr view "$PR_NUMBER" -R "$REPO" --json headRefOid,state --jq 'select(.
 [ -n "$head" ] || { echo "PR #$PR_NUMBER is not open; no Codex review requested."; exit 0; }
 
 # Already requested for this commit by someone with write access (or the token's
-# user), or Codex has already reviewed it: do not ask twice.
-if gh api --paginate "repos/$REPO/issues/$PR_NUMBER/comments?per_page=100" \
-     --jq ".[] | select(.author_association == \"OWNER\" or .author_association == \"MEMBER\" or .author_association == \"COLLABORATOR\") | .body" \
-     | grep -qF "$REQUEST_MARKER sha=$head -->"; then
+# user), or Codex has already reviewed it: do not ask twice. A failed lookup
+# stops the script (set -e) rather than risk a duplicate.
+trusted=$(gh api --paginate "repos/$REPO/issues/$PR_NUMBER/comments?per_page=100" \
+  --jq ".[] | select(.author_association == \"OWNER\" or .author_association == \"MEMBER\" or .author_association == \"COLLABORATOR\") | .body")
+if grep -qF -- "$REQUEST_MARKER sha=$head -->" <<<"$trusted"; then
   echo "Codex review already requested for ${head:0:7}."; exit 0
 fi
-if gh api --paginate "repos/$REPO/pulls/$PR_NUMBER/reviews?per_page=100" \
-     --jq ".[] | select(.user.login == \"$CODEX_BOT\" and .commit_id == \"$head\") | .id" | grep -q .; then
+reviewed=$(gh api --paginate "repos/$REPO/pulls/$PR_NUMBER/reviews?per_page=100" \
+  --jq ".[] | select(.user.login == \"$CODEX_BOT\" and .commit_id == \"$head\") | .id")
+if [ -n "$reviewed" ]; then
   echo "Codex already reviewed ${head:0:7}."; exit 0
 fi
 

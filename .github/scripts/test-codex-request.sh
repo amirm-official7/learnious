@@ -43,6 +43,36 @@ check "a marker from someone without write access does not suppress it" 1 "$(cod
 setup; printf '{"headRefOid":"ccc","state":"CLOSED"}' > "$MOCK/pr_9.json"; run
 check "closed PR: nothing posted, not an error" 0:0 "$RC:$(codex_requests)"
 
+echo "== large comment streams (SIGPIPE regression, Codex on 9dfb6e5)"
+# Enough trusted comment text after the marker to overflow the pipe buffer, so a
+# reader that quits at the first match would leave gh writing into a closed pipe.
+bulk() {  # login association count -> JSON array of long comments
+  jq -n --arg u "$1" --arg a "$2" --argjson n "$3" \
+    '[range($n) | {user: {login: $u}, author_association: $a, body: ("filler " * 400)}]'
+}
+setup
+jq -n '[{user: {login: "jj"}, author_association: "OWNER", body: "@codex review\n\n<!-- claude-pipeline:codex-request sha=ccc -->"}]' > "$MOCK/m.json"
+bulk jj OWNER 300 > "$MOCK/b.json"   # ~840 KB after the marker
+jq -s add "$MOCK/m.json" "$MOCK/b.json" > "$MOCK/api/repos__o__r__issues__9__comments.json"
+run
+check "marker followed by a large stream: no duplicate request" 0:1 "$RC:$(codex_requests)"
+
+setup
+jq -n '[range(20000) | {user: {login: "chatgpt-codex-connector[bot]"}, commit_id: "ccc", id: .}]' > "$MOCK/api/repos__o__r__pulls__9__reviews.json"
+run
+check "many Codex reviews of the head: no request" 0:0 "$RC:$(codex_requests)"
+
+setup; export CODEX_REVIEW_TOKEN=""; run
+jq --slurpfile b <(bulk github-actions[bot] NONE 300) '. + $b[0]' "$MOCK/api/repos__o__r__issues__9__comments.json" > "$MOCK/t.json" \
+  && mv "$MOCK/t.json" "$MOCK/api/repos__o__r__issues__9__comments.json"
+run
+check "error marker followed by a large stream: error comment not repeated" 1 \
+  "$(comments '[.[] | select(.body | contains("codex-token-error kind=missing"))] | length')"
+
+setup; export MOCK_GH_FAIL='issues/9/comments'; run
+check "comments unreadable: no request (fails instead of risking a duplicate)" "1:0" "$((RC != 0)):$(codex_requests)"
+unset MOCK_GH_FAIL
+
 echo "== missing token"
 setup; export CODEX_REVIEW_TOKEN=""; run
 check "missing: fails the step" 1 "$RC"

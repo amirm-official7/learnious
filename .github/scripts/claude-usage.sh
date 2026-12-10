@@ -323,7 +323,7 @@ tick() {
   # One resumed task at a time: they share the same account allowance.
   if [ "$active" -gt 0 ]; then echo "A resumed task is still running; waiting."; return 0; fi
   if [ "${#due[@]}" -eq 0 ]; then echo "Nothing due."; return 0; fi
-  n=$(printf '%s\n' "${due[@]}" | sort -n | head -1 | cut -d: -f2)
+  n=$(printf '%s\n' "${due[@]}" | sort -n | awk -F: 'NR == 1 {print $2}')  # awk reads all: no SIGPIPE
   state=$(latest_state "$n")
   local wf args=()
   wf=$(jq -r .workflow <<<"$state")

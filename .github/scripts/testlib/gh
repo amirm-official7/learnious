@@ -59,8 +59,11 @@ if [ "${1:-}" = "api" ]; then
     if $skip; then skip=false; continue; fi
     case "$a" in --jq|-f|-F|--input|-X|-H) skip=true ;; --*) ;; *) [ -z "$path" ] && path=$a ;; esac
   done
+  # MOCK_GH_FAIL=<substring>: requests whose path contains it fail like an API error.
+  if [ -n "${MOCK_GH_FAIL:-}" ] && [[ "$path" == *"$MOCK_GH_FAIL"* ]]; then echo "HTTP 502: Bad Gateway" >&2; exit 1; fi
   f=$(fixture "$path")
-  if [ -f "$f" ]; then out < "$f"; exit 0; fi
+  # Exit with the writer's status, as gh does: a closed pipe is a failure (141).
+  if [ -f "$f" ]; then rc=0; out < "$f" || rc=$?; exit "$rc"; fi
   case "$path" in */comments*|*/reviews*) echo '[]' | out; exit 0 ;; esac
   echo "gh mock: no fixture for $path" >&2; exit 1
 fi
