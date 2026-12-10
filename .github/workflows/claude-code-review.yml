@@ -1,45 +1,222 @@
 name: Claude Code Review
 
+# Reviews pull requests and, for pipeline PRs (claude/* branches), hands the
+# findings to claude-autofix.yml. Pipeline PRs are opened and updated with
+# tokens that GitHub does not let trigger workflows, so they are reviewed via
+# workflow_dispatch from claude.yml / claude-autofix.yml instead.
+
 on:
   pull_request:
     types: [opened, synchronize, ready_for_review, reopened]
-    # Optional: Only run on specific file changes
-    # paths:
-    #   - "src/**/*.ts"
-    #   - "src/**/*.tsx"
-    #   - "src/**/*.js"
-    #   - "src/**/*.jsx"
+  workflow_dispatch:
+    inputs:
+      pr_number:
+        description: "Pull request number to review"
+        required: true
+        type: string
+      usage_retry:
+        description: "Set by the usage-limit scheduler (claude-usage-resume.yml)"
+        required: false
+        default: false
+        type: boolean
 
 jobs:
   claude-review:
-    # Optional: Filter by PR author
-    # if: |
-    #   github.event.pull_request.user.login == 'external-contributor' ||
-    #   github.event.pull_request.user.login == 'new-developer' ||
-    #   github.event.pull_request.author_association == 'FIRST_TIME_CONTRIBUTOR'
-
+    # Human-authored activity on same-repo PRs, or an explicit dispatch
+    # (dispatching requires write access).
+    if: |
+      github.event_name == 'workflow_dispatch' || (
+        github.event.sender.type == 'User' &&
+        github.event.pull_request.draft == false &&
+        github.event.pull_request.head.repo.full_name == github.repository)
     runs-on: ubuntu-latest
+    concurrency:
+      group: claude-review-${{ inputs.pr_number || github.event.pull_request.number }}
+      cancel-in-progress: true
     permissions:
       contents: read
-      pull-requests: read
-      issues: read
+      pull-requests: write # post the review findings
+      issues: write # usage-limit status labels and comments
       id-token: write
-
+    outputs:
+      pr_number: ${{ steps.pr.outputs.number }}
+      category: ${{ steps.classify.outputs.category }}
+    env:
+      GH_TOKEN: ${{ github.token }}
+      REPO: ${{ github.repository }}
+      USAGE_RETRY: ${{ inputs.usage_retry || false }}
     steps:
-      - name: Checkout repository
+      - name: Load usage-recovery script (from this workflow's commit)
+        run: |
+          gh api "repos/$REPO/contents/.github/scripts/claude-usage.sh?ref=$GITHUB_WORKFLOW_SHA" --jq .content \
+            | base64 -d > "$RUNNER_TEMP/claude-usage.sh"
+          chmod +x "$RUNNER_TEMP/claude-usage.sh"
+
+      - name: Resolve pull request
+        id: pr
+        env:
+          GH_TOKEN: ${{ github.token }}
+          PR_NUMBER: ${{ inputs.pr_number || github.event.pull_request.number }}
+        run: |
+          set -euo pipefail
+          [[ "$PR_NUMBER" =~ ^[0-9]+$ ]] || { echo "Invalid PR number"; exit 1; }
+          pr=$(gh pr view "$PR_NUMBER" -R "$GITHUB_REPOSITORY" --json state,headRefOid,labels)
+          state=$(jq -r .state <<<"$pr")
+          echo "number=$PR_NUMBER" >> "$GITHUB_OUTPUT"
+          if [ "$state" != "OPEN" ]; then
+            echo "PR #$PR_NUMBER is $state"
+            if [ "$USAGE_RETRY" = "true" ]; then
+              gh issue edit "$PR_NUMBER" -R "$REPO" --remove-label claude:resuming --remove-label claude:paused-usage-limit >/dev/null 2>&1 || true
+            fi
+            exit 1
+          fi
+          # While a task on this PR is paused for a usage limit, a new review would
+          # only hit the same limit; the resumed task requests one when it is done.
+          if [ "$USAGE_RETRY" != "true" ] && jq -e '[.labels[].name] | any(. == "claude:paused-usage-limit" or . == "claude:resuming")' <<<"$pr" >/dev/null; then
+            echo "PR #$PR_NUMBER is paused for a Claude usage limit; skipping this review."
+            echo "proceed=false" >> "$GITHUB_OUTPUT"
+            exit 0
+          fi
+          echo "proceed=true" >> "$GITHUB_OUTPUT"
+          # Review exactly this commit, so findings are attached to the code Claude read.
+          echo "head_sha=$(jq -r .headRefOid <<<"$pr")" >> "$GITHUB_OUTPUT"
+
+      - name: Checkout pull request
+        if: steps.pr.outputs.proceed == 'true'
         uses: actions/checkout@v4
         with:
+          ref: ${{ steps.pr.outputs.head_sha }}
           fetch-depth: 1
 
       - name: Run Claude Code Review
         id: claude-review
+        if: steps.pr.outputs.proceed == 'true'
+        # A usage limit is handled below (pause and resume), not as a job failure.
+        continue-on-error: true
         uses: anthropics/claude-code-action@v1
         with:
           claude_code_oauth_token: ${{ secrets.CLAUDE_CODE_OAUTH_TOKEN }}
+          # Dispatched runs are started by this repository's own workflows,
+          # whose actor is github-actions[bot]. No other bot is allowed.
+          allowed_bots: "github-actions[bot]"
           plugin_marketplaces: 'https://github.com/anthropics/claude-code.git'
           plugins: 'code-review@claude-code-plugins'
-          prompt: '/code-review:code-review --comment ${{ github.repository }}/pull/${{ github.event.pull_request.number }}'
-          claude_args: '--allowedTools "mcp__github_inline_comment__create_inline_comment"'
-          # See https://github.com/anthropics/claude-code-action/blob/main/docs/usage.md
-          # or https://code.claude.com/docs/en/cli-reference for available options
+          # The action only installs its inline-comment tool for pull_request
+          # events, not for the dispatched runs this pipeline uses. So Claude
+          # only reviews (read-only) and returns findings as structured output;
+          # the next step posts them, identically for every trigger.
+          prompt: |
+            /code-review:code-review ${{ github.repository }}/pull/${{ steps.pr.outputs.number }}
 
+            Do not post comments yourself. Return every issue you would report in
+            findings: path relative to the repository root, the line number in the
+            PR's new version of the file (0 if it is not tied to a line), severity
+            (high, medium or low) and body (what is wrong, why, and how to fix it).
+            Return an empty findings list if there are no issues.
+          claude_args: |
+            --allowedTools "Read,Glob,Grep,Task,Bash(gh pr view:*),Bash(gh pr diff:*),Bash(gh pr list:*),Bash(git diff:*),Bash(git log:*),Bash(git show:*),Bash(git blame:*)"
+            --disallowedTools "Edit,Write,NotebookEdit,Bash(gh pr comment:*),Bash(gh pr review:*),Bash(gh pr merge:*),Bash(gh api:*),Bash(git push:*),Bash(git commit:*)"
+            --json-schema '{"type":"object","properties":{"findings":{"type":"array","items":{"type":"object","properties":{"path":{"type":"string"},"line":{"type":"integer"},"severity":{"type":"string","enum":["high","medium","low"]},"body":{"type":"string"}},"required":["path","line","severity","body"]}}},"required":["findings"]}'
+
+      - name: Classify the run
+        id: classify
+        if: always() && steps.claude-review.outcome != 'skipped' && steps.claude-review.outcome != ''
+        env:
+          EXEC_FILE: ${{ steps.claude-review.outputs.execution_file }}
+          OUTCOME: ${{ steps.claude-review.outcome }}
+        run: |
+          c=$("$RUNNER_TEMP/claude-usage.sh" classify "$EXEC_FILE" "$OUTCOME")
+          echo "$c" | jq .
+          echo "json=$c" >> "$GITHUB_OUTPUT"
+          echo "category=$(jq -r .category <<<"$c")" >> "$GITHUB_OUTPUT"
+
+      - name: Usage-limit pause or outcome report
+        if: always() && steps.classify.outputs.category != ''
+        env:
+          ANCHOR: ${{ steps.pr.outputs.number }}
+          KIND: review
+          WORKFLOW: claude-code-review.yml
+          INPUTS: '{"pr_number":"${{ steps.pr.outputs.number }}"}'
+          TASK: "Claude Code Review of PR #${{ steps.pr.outputs.number }}"
+          CLASSIFICATION: ${{ steps.classify.outputs.json }}
+          RUN_URL: ${{ github.server_url }}/${{ github.repository }}/actions/runs/${{ github.run_id }}
+        run: '"$RUNNER_TEMP/claude-usage.sh" finish'
+
+      - name: Post findings as inline review comments
+        if: steps.classify.outputs.category == 'success'
+        env:
+          GH_TOKEN: ${{ github.token }}
+          PR_NUMBER: ${{ steps.pr.outputs.number }}
+          HEAD_SHA: ${{ steps.pr.outputs.head_sha }}
+          RESULT: ${{ steps.claude-review.outputs.structured_output }}
+        run: |
+          set -euo pipefail
+          # The marker is what claude-autofix.yml counts as a Claude finding.
+          marker='<!-- claude-code-review-finding -->'
+          if ! printf '%s' "${RESULT:-}" | jq -e '.findings | type == "array"' >/dev/null 2>&1; then
+            echo "Claude returned no structured findings."; exit 1
+          fi
+          total=$(printf '%s' "$RESULT" | jq '.findings | length')
+          posted=0
+          : > unplaced.md
+          while IFS= read -r f; do
+            path=$(jq -r .path <<<"$f")
+            line=$(jq -r .line <<<"$f")
+            body=$(jq -r '"\(.body)\n\n_Claude Code Review · severity: \(.severity)_"' <<<"$f")
+            body="$marker"$'\n'"$body"
+            # On the changed line if GitHub accepts it, otherwise on the file.
+            if [ "$line" -gt 0 ] && jq -n --arg b "$body" --arg c "$HEAD_SHA" --arg p "$path" --argjson l "$line" \
+                '{body:$b, commit_id:$c, path:$p, line:$l, side:"RIGHT"}' \
+                | gh api "repos/$GITHUB_REPOSITORY/pulls/$PR_NUMBER/comments" --input - --silent 2>/dev/null; then
+              posted=$((posted + 1))
+            elif jq -n --arg b "$body" --arg c "$HEAD_SHA" --arg p "$path" \
+                '{body:$b, commit_id:$c, path:$p, subject_type:"file"}' \
+                | gh api "repos/$GITHUB_REPOSITORY/pulls/$PR_NUMBER/comments" --input - --silent 2>/dev/null; then
+              posted=$((posted + 1))
+            else
+              printf -- '- `%s:%s` %s\n' "$path" "$line" "$(jq -r .body <<<"$f" | head -c 1000)" >> unplaced.md
+            fi
+          done < <(printf '%s' "$RESULT" | jq -c '.findings[]')
+
+          {
+            if [ "$total" -eq 0 ]; then
+              echo "**Claude Code Review:** no issues found on \`${HEAD_SHA:0:7}\`."
+            else
+              echo "**Claude Code Review:** $total finding(s) on \`${HEAD_SHA:0:7}\`, $posted posted inline."
+            fi
+            if [ -s unplaced.md ]; then
+              echo; echo "These could not be attached to a file in this PR:"; echo; cat unplaced.md
+            fi
+          } > summary.md
+          gh pr comment "$PR_NUMBER" -R "$GITHUB_REPOSITORY" --body-file summary.md
+
+      - name: Fail on errors that are not usage limits
+        if: always() && steps.classify.outputs.category != '' && steps.classify.outputs.category != 'success' && steps.classify.outputs.category != 'usage_limit' && steps.classify.outputs.category != 'skipped'
+        env:
+          CATEGORY: ${{ steps.classify.outputs.category }}
+        run: |
+          echo "::error::Claude review failed: $CATEGORY (not a usage limit, not retried)"
+          exit 1
+
+  request-fixes:
+    needs: claude-review
+    # Only after a completed review; a paused review hands nothing over.
+    if: needs.claude-review.outputs.category == 'success'
+    runs-on: ubuntu-latest
+    permissions:
+      actions: write
+      pull-requests: read
+    steps:
+      - name: Hand findings to Claude (pipeline PRs only)
+        env:
+          GH_TOKEN: ${{ github.token }}
+          PR_NUMBER: ${{ needs.claude-review.outputs.pr_number }}
+          DEFAULT_BRANCH: ${{ github.event.repository.default_branch }}
+        run: |
+          set -euo pipefail
+          head=$(gh pr view "$PR_NUMBER" -R "$GITHUB_REPOSITORY" --json headRefName --jq .headRefName)
+          if [[ "$head" != claude/* ]]; then
+            echo "Not a pipeline PR; automatic corrections are only for claude/* branches."; exit 0
+          fi
+          gh workflow run claude-autofix.yml -R "$GITHUB_REPOSITORY" --ref "$DEFAULT_BRANCH" \
+            -f pr_number="$PR_NUMBER" -f mode=review

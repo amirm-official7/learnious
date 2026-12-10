@@ -1,0 +1,48 @@
+name: Claude Usage-Limit Resume
+
+# Resumes Claude tasks that a usage limit paused (label claude:paused-usage-limit).
+# Each paused task stores its state in a pipeline comment: what to re-run, its
+# branch, and when the reported limits reset. Runners never wait for a reset:
+# this short job runs on a schedule and re-dispatches at most one due task.
+# See .github/AUTOMATION.md.
+
+on:
+  schedule:
+    - cron: "7,22,37,52 * * * *" # every 15 minutes (GitHub may delay scheduled runs)
+  workflow_dispatch:
+    inputs:
+      number:
+        description: "Resume this paused issue/PR now, ignoring its reset time"
+        required: false
+        type: string
+
+# Never two schedulers at once, so a task cannot be dispatched twice.
+concurrency:
+  group: claude-usage-resume
+  cancel-in-progress: false
+
+jobs:
+  tick:
+    runs-on: ubuntu-latest
+    timeout-minutes: 5
+    permissions:
+      contents: read
+      issues: write # state comments, labels, status issue
+      pull-requests: write
+      actions: write # dispatch the paused workflow
+    env:
+      GH_TOKEN: ${{ github.token }}
+      REPO: ${{ github.repository }}
+      FORCE_NUMBER: ${{ inputs.number }}
+      RUN_URL: ${{ github.server_url }}/${{ github.repository }}/actions/runs/${{ github.run_id }}
+    steps:
+      - name: Load usage-recovery script (from this workflow's commit)
+        run: |
+          gh api "repos/$REPO/contents/.github/scripts/claude-usage.sh?ref=$GITHUB_WORKFLOW_SHA" --jq .content \
+            | base64 -d > "$RUNNER_TEMP/claude-usage.sh"
+          chmod +x "$RUNNER_TEMP/claude-usage.sh"
+
+      - name: Resume a due task
+        run: |
+          [[ -z "$FORCE_NUMBER" || "$FORCE_NUMBER" =~ ^[0-9]+$ ]] || { echo "Invalid number"; exit 1; }
+          "$RUNNER_TEMP/claude-usage.sh" tick

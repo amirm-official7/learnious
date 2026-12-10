@@ -1,0 +1,20 @@
+name: Pipeline Checks
+
+# Static checks and offline tests for the Claude pipeline (no secrets needed).
+on:
+  pull_request:
+    paths:
+      - ".github/workflows/**"
+      - ".github/scripts/**"
+
+permissions:
+  contents: read
+
+jobs:
+  validate:
+    runs-on: ubuntu-latest
+    timeout-minutes: 5
+    steps:
+      - uses: actions/checkout@v4
+      - name: Validate workflows and test usage-limit recovery
+        run: bash .github/scripts/validate-pipeline.sh
