@@ -37,25 +37,30 @@ cmd_state() {
 }
 
 cmd_collect() {  # PR HEAD -> {head_sha, state, current, rounds}
-  local pr=$1 head=$2 bodies markers comments state
+  local pr=$1 head=$2 bodies state tmp
+  tmp=$(mktemp -d); trap 'rm -rf "$tmp"' RETURN
   bodies=$(gh api --paginate "repos/$REPO/issues/$pr/comments?per_page=100" \
     --jq '.[] | select(.user.login == "github-actions[bot]") | .body')
-  markers=$({ grep -oE '<!-- claude-autofix-(round|handled|stopped) [^>]*-->' <<<"$bodies" || true; } \
-    | jq -R '{kind: capture("claude-autofix-(?<k>[a-z]+)").k} + ([scan("([a-z_]+)=([^ ]+)")] | map({(.[0]): .[1]}) | add // {})' \
-    | jq -s .)
+  { grep -oE '<!-- claude-autofix-(round|handled|stopped) [^>]*-->' <<<"$bodies" || true; } \
+    | jq -cR '{kind: capture("claude-autofix-(?<k>[a-z]+)").k} + ([scan("([a-z_]+)=([^ ]+)")] | map({(.[0]): .[1]}) | add // {})' \
+    > "$tmp/markers"
   # Reviewer findings on any commit, keyed by the commit they were made on.
-  comments=$(gh api --paginate "repos/$REPO/pulls/$pr/comments?per_page=100" \
-    --jq ".[] | select(.in_reply_to_id == null and ((.user.login == \"github-actions[bot]\" and (.body | contains(\"$FINDING_MARKER\"))) or .user.login == \"$CODEX_BOT\")) | {sha: (.original_commit_id // .commit_id), path: (.path // \"\"), user: .user.login, body}" \
-    | jq -s .)
+  gh api --paginate "repos/$REPO/pulls/$pr/comments?per_page=100" \
+    --jq ".[] | select(.in_reply_to_id == null and ((.user.login == \"github-actions[bot]\" and (.body | contains(\"$FINDING_MARKER\"))) or .user.login == \"$CODEX_BOT\")) | {id: (.id | tostring), sha: (.original_commit_id // .commit_id), path: (.path // \"\"), user: .user.login, body}" \
+    > "$tmp/comments"
   state=$(cmd_state "$pr")
-  jq -n --arg head "$head" --arg state "$state" --argjson m "$markers" --argjson c "$comments" '
+  # Files, not arguments: a long review history exceeds the per-argument limit.
+  jq -n --arg head "$head" --arg state "$state" --slurpfile m "$tmp/markers" --slurpfile c "$tmp/comments" '
     ($m | (map(.kind) | rindex("stopped")) as $s | if $s == null then . else .[$s + 1:] end) as $since
     | {head_sha: $head, state: $state,
        current: [$c[] | select(.sha == $head)],
        rounds: [$since[] | select(.kind == "round") | . as $r
                 | {n: (.n // "?"), sha: .sha, state: (.state // ""),
                    handled: any($since[]; .kind == "handled" and .n == $r.n and .sha == $r.sha),
-                   findings: [$c[] | select(.sha == $r.sha)]}]}'
+                   # The findings this round was handed (late ones excluded); rounds
+                   # recorded before IDs fall back to every finding on their commit.
+                   findings: (if ($r.ids // "") != "" then ($r.ids | split(",")) as $ids | [$c[] | select(.id as $i | any($ids[]; . == $i))]
+                              else [$c[] | select(.sha == $r.sha)] end)}]}'
 }
 
 cmd_assess() {

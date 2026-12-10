@@ -104,6 +104,7 @@ jobs:
       findings_sha: ${{ steps.check.outputs.findings_sha || steps.check.outputs.head_sha }}
       findings: ${{ steps.check.outputs.findings }}
       progress: ${{ steps.check.outputs.progress }}
+      finding_ids: ${{ steps.check.outputs.finding_ids }}
     steps:
       - name: Load pipeline scripts (from this workflow's commit)
         env:
@@ -188,11 +189,12 @@ jobs:
             # read again from the PR.
             # A WIP checkpoint may sit on top of the reviewed commit, so take the
             # findings from the commit recorded in the round's marker.
-            fsha=$(gh api --paginate "repos/$REPO/issues/$PR_NUMBER/comments?per_page=100" \
+            marker=$(gh api --paginate "repos/$REPO/issues/$PR_NUMBER/comments?per_page=100" \
               --jq '.[] | select(.user.login == "github-actions[bot]") | .body' \
-              | grep -o "<!-- claude-autofix-round n=${RETRY_ROUND:-x} sha=[0-9a-f]* findings=[0-9]*" | tail -1 || true)
-            echo "findings=$(sed -E 's/.*findings=//' <<<"$fsha")" >> "$GITHUB_OUTPUT"
-            fsha=$(sed -E 's/.*sha=([0-9a-f]*).*/\1/' <<<"$fsha")
+              | grep -oE "<!-- claude-autofix-round n=${RETRY_ROUND:-x} sha=[0-9a-f]+ [^>]*-->" | tail -1 || true)
+            echo "findings=$(sed -nE 's/.* findings=([0-9]+).*/\1/p' <<<"$marker")" >> "$GITHUB_OUTPUT"
+            echo "finding_ids=$(sed -nE 's/.* ids=([0-9,]+).*/\1/p' <<<"$marker")" >> "$GITHUB_OUTPUT"
+            fsha=$(sed -nE 's/.* sha=([0-9a-f]+).*/\1/p' <<<"$marker")
             echo "findings_sha=${fsha:-$head_sha}" >> "$GITHUB_OUTPUT"
             echo "round=${RETRY_ROUND:-0}" >> "$GITHUB_OUTPUT"
             echo "proceed=true" >> "$GITHUB_OUTPUT"
@@ -203,10 +205,13 @@ jobs:
           esac
 
           # Findings = top-level inline comments the reviewers made on the current commit.
-          findings=$(gh api --paginate "repos/$REPO/pulls/$PR_NUMBER/comments?per_page=100" \
-            --jq "[.[] | select((.original_commit_id // .commit_id) == \"$head_sha\" and .in_reply_to_id == null and ((.user.login == \"github-actions[bot]\" and (.body | contains(\"$FINDING_MARKER\"))) or .user.login == \"$CODEX_BOT\"))] | length" \
-            | awk '{s+=$1} END {print s+0}')
+          # Their comment IDs are recorded in the round marker and handed to Claude,
+          # so a finding posted later is never counted as one this round attempted.
+          ids=$(gh api --paginate "repos/$REPO/pulls/$PR_NUMBER/comments?per_page=100" \
+            --jq ".[] | select((.original_commit_id // .commit_id) == \"$head_sha\" and .in_reply_to_id == null and ((.user.login == \"github-actions[bot]\" and (.body | contains(\"$FINDING_MARKER\"))) or .user.login == \"$CODEX_BOT\")) | .id")
+          findings=$(grep -c . <<<"$ids" || true)
           [ "$findings" -gt 0 ] || stop "No findings on $head_sha."
+          ids=$(paste -sd, - <<<"$ids")
 
           # Markers are only trusted from github-actions[bot]. A round marker is
           # posted when a round starts; a handled marker only when Claude finished
@@ -215,7 +220,11 @@ jobs:
           bodies=$(gh api --paginate "repos/$REPO/issues/$PR_NUMBER/comments?per_page=100" \
             --jq '.[] | select(.user.login == "github-actions[bot]") | .body')
           rounds=$(grep -o '<!-- claude-autofix-round [^>]*-->' <<<"$bodies" | grep -c . || true)  # numbering only
-          handled=$(grep -o '<!-- claude-autofix-handled [^>]*-->' <<<"$bodies" | grep "sha=$head_sha " \
+          # Only since the last stop: a person who removes claude:needs-human
+          # restarts corrections, including for findings handled before the stop.
+          since=$bodies
+          case "$bodies" in *"<!-- claude-autofix-stopped "*) since=${bodies##*<!-- claude-autofix-stopped } ;; esac
+          handled=$(grep -o '<!-- claude-autofix-handled [^>]*-->' <<<"$since" | grep "sha=$head_sha " \
             | sed -E 's/.*findings=([0-9]+).*/\1/' | sort -n | tail -1 || true)
           if [ -n "$handled" ] && [ "$findings" -le "$handled" ]; then
             stop "Findings on $head_sha were already handled by Claude."
@@ -245,9 +254,10 @@ jobs:
 
           round=$((rounds + 1))
           state=$(jq -r .state <<<"$input")
-          gh pr comment "$PR_NUMBER" -R "$REPO" --body "<!-- claude-autofix-round n=$round sha=$head_sha findings=$findings state=$state -->
+          gh pr comment "$PR_NUMBER" -R "$REPO" --body "<!-- claude-autofix-round n=$round sha=$head_sha findings=$findings state=$state ids=$ids -->
           Automatic correction round $round: handing $findings review finding(s) on \`${head_sha:0:7}\` to Claude. $message"
           echo "round=$round" >> "$GITHUB_OUTPUT"
+          echo "finding_ids=$ids" >> "$GITHUB_OUTPUT"
           echo "progress=$(jq -c '{repeated}' <<<"$verdict")" >> "$GITHUB_OUTPUT"
           echo "findings=$findings" >> "$GITHUB_OUTPUT"
           echo "proceed=true" >> "$GITHUB_OUTPUT"
@@ -275,6 +285,7 @@ jobs:
       FINDINGS_SHA: ${{ needs.gate.outputs.findings_sha }}
       FINDINGS: ${{ needs.gate.outputs.findings }}
       PROGRESS: ${{ needs.gate.outputs.progress }}
+      FINDING_IDS: ${{ needs.gate.outputs.finding_ids }}
       SOURCE_COMMENT: ${{ inputs.source_comment }}
       # The commit the reviews last saw: for a resumed run, the head before the
       # interrupted run (a checkpoint may sit on top); otherwise the current head.
@@ -303,6 +314,8 @@ jobs:
           {
             echo "# Context for PR #$PR_NUMBER (branch $HEAD_REF, mode $MODE)"
             echo
+            # Exactly the findings the gate handed to this round (by comment ID; the
+            # same commit filter as the gate for rounds recorded before IDs).
             echo "## Review findings on the reviewed commit ($FINDINGS_SHA)"
             if [ "$USAGE_RETRY" = "true" ]; then
               echo
@@ -311,7 +324,7 @@ jobs:
               echo "git log and the current code first, keep what is done, and finish only what is left."
             fi
             gh api --paginate "repos/$REPO/pulls/$PR_NUMBER/comments?per_page=100" \
-              --jq ".[] | select(.commit_id == \"$FINDINGS_SHA\" and .in_reply_to_id == null and ((.user.login == \"github-actions[bot]\" and (.body | contains(\"$FINDING_MARKER\"))) or .user.login == \"$CODEX_BOT\")) | \"\n### \(.user.login) on \(.path):\(.line // .original_line)\n\(.body)\""
+              --jq "(env.FINDING_IDS // \"\" | split(\",\") | map(select(. != \"\"))) as \$ids | .[] | select(.in_reply_to_id == null and ((.user.login == \"github-actions[bot]\" and (.body | contains(\"$FINDING_MARKER\"))) or .user.login == \"$CODEX_BOT\") and (if (\$ids | length) > 0 then (.id | tostring) as \$i | any(\$ids[]; . == \$i) else (.original_commit_id // .commit_id) == \"$FINDINGS_SHA\" end)) | \"\n### \(.user.login) on \(.path):\(.line // .original_line)\n\(.body)\""
             # Findings that survived earlier corrections: ask for a different approach.
             printf '%s' "${PROGRESS:-}" | jq -r 'select((.repeated // []) | length > 0)
               | "\n## Findings that came back\n\nThese were handed to Claude in earlier rounds and are still reported, so the earlier fix did not resolve them. Do not repeat it: find the root cause, take a different approach, or explain in your summary why the finding is not actionable.\n" + ([.repeated[] | "- `\(.path)`: \(.title) (\(.attempts) earlier round(s))"] | join("\n"))' 2>/dev/null || true

@@ -49,7 +49,7 @@ fx() { printf '%s' "$2" > "$MOCK/api/${1//\//__}.json"; }  # fx API-PATH JSON
 AUTOFIX="$WF/claude-autofix.yml"; CLAUDE="$WF/claude.yml"; REVIEW="$WF/claude-code-review.yml"
 GATE="Check progress, duplicates and findings"
 pr_fixture() { printf '{"state":"OPEN","headRefName":"claude/issue-3-x","headRefOid":"aaa","isCrossRepository":false,"labels":%s}' "${2:-[]}" > "$MOCK/pr_$1.json"; }
-two_findings='[{"commit_id":"aaa","in_reply_to_id":null,"user":{"login":"chatgpt-codex-connector[bot]"},"body":"a"},{"commit_id":"aaa","in_reply_to_id":null,"user":{"login":"github-actions[bot]"},"body":"<!-- claude-code-review-finding -->\nb"}]'
+two_findings='[{"id":11,"commit_id":"aaa","in_reply_to_id":null,"user":{"login":"chatgpt-codex-connector[bot]"},"body":"a"},{"id":12,"commit_id":"aaa","in_reply_to_id":null,"user":{"login":"github-actions[bot]"},"body":"<!-- claude-code-review-finding -->\nb"}]'
 gate_env() {
   export PR_NUMBER=7 MODE=${1:-review} SOURCE_NUMBER=${2:-} USAGE_RETRY=false RETRY_ROUND="" SOURCE_COMMENT="" \
     RUNNER_TEMP="$TMP/gate-rt" FINDING_MARKER='<!-- claude-code-review-finding -->'
@@ -85,7 +85,8 @@ check "no fixed limit: three earlier rounds do not stop a fourth" "true:4:no" "$
 
 echo "== autofix gate: progress safeguards replace the round limit"
 # finding BODY on COMMIT by a reviewer, as the API returns it
-finding() { jq -nc --arg s "$1" --arg b "$2" --arg p "${3:-src/age.py}" '{commit_id: $s, original_commit_id: $s, in_reply_to_id: null, path: $p, user: {login: "chatgpt-codex-connector[bot]"}, body: $b}'; }
+# (IDs are derived from the content so fixtures built in subshells stay unique.)
+finding() { jq -nc --arg s "$1" --arg b "$2" --arg p "${3:-src/age.py}" --arg id "${4:-}" '{id: (if $id != "" then ($id | tonumber) else ($s + $p + $b | explode | to_entries | map((.key + 1) * .value) | add) end), commit_id: $s, original_commit_id: $s, in_reply_to_id: null, path: $p, user: {login: "chatgpt-codex-connector[bot]"}, body: $b}'; }
 round_markers() {  # "n:sha:state" ... -> round + handled markers
   local r; for r in "$@"; do IFS=: read -r n sha st <<<"$r"
     jq -nc --arg b "<!-- claude-autofix-round n=$n sha=$sha findings=1 state=$st -->" '{user: {login: "github-actions[bot]"}, body: $b}'
@@ -104,7 +105,7 @@ fx repos/o/r/pulls/7/comments "$(jq -s . <(finding a1 "$OTHER1") <(finding a2 "$
 fx repos/o/r/issues/7/comments "$(round_markers "1:a1:$(state_of blob1)" "2:a2:$(state_of blob2)")"
 run_step "$AUTOFIX" gate "$GATE"
 check "each round resolves its findings and new ones appear: continues" "true:3" "$(output proceed):$(output round)"
-check "the round marker records the PR state" yes "$(jq -r '.[].body' "$MOCK/api/repos__o__r__issues__7__comments.json" | grep -q "<!-- claude-autofix-round n=3 sha=aaa findings=1 state=$(state_of blob3) -->" && echo yes || echo no)"
+check "the round marker records the PR state" yes "$(jq -r '.[].body' "$MOCK/api/repos__o__r__issues__7__comments.json" | grep -qE "<!-- claude-autofix-round n=3 sha=aaa findings=1 state=$(state_of blob3) ids=[0-9]+ -->" && echo yes || echo no)"
 
 reset_mock; gate_env; pr_fixture 7; files_state blob3
 fx repos/o/r/pulls/7/comments "$(jq -s . <(finding a1 "$BOUNDARY") <(finding a2 "$BOUNDARY2") <(finding aaa "$BOUNDARY"))"
@@ -447,6 +448,63 @@ check "the script matches that run-name" yes "$(grep -q 'REVIEW_TITLE_PREFIX="Cl
   "$(early_exit_audit "$WF"/*.yml "$HERE/claude-usage.sh" "$HERE/request-codex-review.sh" "$HERE/correction-progress.sh")"
 check "the audit detects the pattern" "x.sh:1: gh api x | grep -qF y" \
   "$(printf 'gh api x | grep -qF y\n' > "$TMP/x.sh"; early_exit_audit "$TMP/x.sh")"
+
+echo "== review findings on 1cfe704/89445d2/6143e44 (PR #14)"
+# 1. Commit filtering: the context shows exactly what the gate counted.
+reset_mock; export PR_NUMBER=7 MODE=review HEAD_REF=claude/issue-3-x FINDINGS_SHA=aaa ISSUE_NUMBER=3 SOURCE_NUMBER="" \
+  USAGE_RETRY=false SOURCE_COMMENT="" PROGRESS="" FINDING_IDS="" FINDING_MARKER='<!-- claude-code-review-finding -->'
+fx repos/o/r/pulls/7/comments '[{"id":21,"commit_id":"zzz","original_commit_id":"aaa","in_reply_to_id":null,"path":"a.py","line":3,"user":{"login":"chatgpt-codex-connector[bot]"},"body":"moved-forward finding"}]'
+run_step "$AUTOFIX" fix "Collect context for Claude"
+check "context selects by original_commit_id, like the gate" yes "$(grep -q 'moved-forward finding' "$RUN_DIR/.git/claude-autofix/context.md" && echo yes || echo no)"
+reset_mock; export FINDING_IDS=21
+fx repos/o/r/pulls/7/comments '[{"id":21,"commit_id":"aaa","original_commit_id":"aaa","in_reply_to_id":null,"path":"a.py","line":3,"user":{"login":"chatgpt-codex-connector[bot]"},"body":"handed finding"},{"id":22,"commit_id":"aaa","original_commit_id":"aaa","in_reply_to_id":null,"path":"a.py","line":9,"user":{"login":"chatgpt-codex-connector[bot]"},"body":"late finding"}]'
+run_step "$AUTOFIX" fix "Collect context for Claude"
+ctx=$(cat "$RUN_DIR/.git/claude-autofix/context.md")
+check "context shows exactly the findings handed to the round" "yes:no" "$(grep -q 'handed finding' <<<"$ctx" && echo yes || echo no):$(grep -q 'late finding' <<<"$ctx" && echo yes || echo no)"
+export FINDING_IDS=""
+reset_mock; gate_env; pr_fixture 7; fx repos/o/r/pulls/7/comments "$two_findings"
+run_step "$AUTOFIX" gate "$GATE"
+check "the gate hands over the IDs it counted" "2:11,12" "$(output findings):$(output finding_ids)"
+
+# 2. Restart after a no-change stop is not blocked by the old handled marker.
+reset_mock; gate_env; pr_fixture 7; fx repos/o/r/pulls/7/comments "$two_findings"
+fx repos/o/r/issues/7/comments '[{"user":{"login":"github-actions[bot]"},"body":"<!-- claude-autofix-round n=1 sha=aaa findings=2 state=s1 ids=11,12 -->"},{"user":{"login":"github-actions[bot]"},"body":"<!-- claude-autofix-handled n=1 sha=aaa findings=2 -->"},{"user":{"login":"github-actions[bot]"},"body":"<!-- claude-autofix-stopped reason=no_change sha=aaa -->\nstopped"}]'
+run_step "$AUTOFIX" gate "$GATE"
+check "after a stop, a restart retries findings handled before it" "true:2" "$(output proceed):$(output round)"
+
+# 3. A long review history does not exceed argument limits.
+reset_mock; gate_env; pr_fixture 7; files_state blob99
+pad=$(printf 'x%.0s' $(seq 1 1000))
+for i in $(seq 1 1500); do jq -nc --arg b "historic finding $i $pad" --argjson i "$((1000 + i))" '{id: $i, commit_id: "old", original_commit_id: "old", in_reply_to_id: null, path: "src/h.py", user: {login: "chatgpt-codex-connector[bot]"}, body: $b}'; done > "$TMP/history.jsonl"
+finding aaa "$BOUNDARY" >> "$TMP/history.jsonl"
+jq -s . "$TMP/history.jsonl" > "$MOCK/api/repos__o__r__pulls__7__comments.json"
+check "the fixture is larger than a single argument may be" yes "$([ "$(wc -c < "$MOCK/api/repos__o__r__pulls__7__comments.json")" -gt 1100000 ] && echo yes || echo no)"
+run_step "$AUTOFIX" gate "$GATE"
+check "1,500 historic findings (1.5 MB): the gate still decides" "true:1" "$(output proceed):$(output findings)"
+
+# 4. Late findings are not counted as attempted by an earlier round.
+reset_mock; gate_env; pr_fixture 7; files_state blob3
+LATE="cache key ignores the locale so translated strings leak between users of the app"
+LATE2="Locale is missing from the cache key: translated strings leak between users of the app"
+fx repos/o/r/pulls/7/comments "$(jq -s . <(finding a1 "$OTHER1" src/age.py 101) <(finding a1 "$LATE" src/age.py 102) <(finding a2 "$LATE2" src/age.py 201) <(finding aaa "$LATE" src/age.py 301))"
+fx repos/o/r/issues/7/comments "$(jq -nc --arg s1 "$(state_of blob1)" --arg s2 "$(state_of blob2)" '[
+  {user: {login: "github-actions[bot]"}, body: "<!-- claude-autofix-round n=1 sha=a1 findings=1 state=\($s1) ids=101 -->"},
+  {user: {login: "github-actions[bot]"}, body: "<!-- claude-autofix-handled n=1 sha=a1 findings=1 -->"},
+  {user: {login: "github-actions[bot]"}, body: "<!-- claude-autofix-round n=2 sha=a2 findings=1 state=\($s2) ids=201 -->"},
+  {user: {login: "github-actions[bot]"}, body: "<!-- claude-autofix-handled n=2 sha=a2 findings=1 -->"}]')"
+run_step "$AUTOFIX" gate "$GATE"
+check "a finding posted after round 1 counts as attempted once, not twice" "true:1" "$(output proceed):$(output progress | jq -r '.repeated[0].attempts')"
+
+# 5. A usage-limit retry hands Claude the same findings (IDs from its marker).
+reset_mock; gate_env; export USAGE_RETRY=true RETRY_ROUND=2; pr_fixture 7
+fx repos/o/r/issues/7/comments '[{"user":{"login":"github-actions[bot]"},"body":"<!-- claude-autofix-round n=2 sha=a2 findings=1 state=s2 ids=201 -->\nround 2"}]'
+run_step "$AUTOFIX" gate "$GATE"
+check "usage retry reads findings, commit and IDs from its round marker" "true:1:a2:201:2" "$(output proceed):$(output findings):$(output findings_sha):$(output finding_ids):$(output round)"
+reset_mock; gate_env; export USAGE_RETRY=true RETRY_ROUND=2; pr_fixture 7
+fx repos/o/r/issues/7/comments '[{"user":{"login":"github-actions[bot]"},"body":"<!-- claude-autofix-round n=2 sha=a2 findings=3 -->"}]'
+run_step "$AUTOFIX" gate "$GATE"
+check "usage retry of a round recorded before IDs still works" "true:3:a2:" "$(output proceed):$(output findings):$(output findings_sha):$(output finding_ids)"
+export USAGE_RETRY=false RETRY_ROUND=""
 
 echo "== no fixed correction-round limit"
 check "no MAX_ROUNDS or round-count limit in any workflow or script" "" \
