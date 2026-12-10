@@ -49,6 +49,7 @@ jobs:
     if: |
       github.event_name == 'workflow_dispatch' || github.event.sender.type == 'User' && (
         (github.event_name == 'issue_comment' &&
+          !contains(github.event.comment.body, '<!-- claude-pipeline:codex-request') &&
           contains(fromJSON('["OWNER","MEMBER","COLLABORATOR"]'), github.event.comment.author_association) &&
           (contains(github.event.comment.body, '@claude') || contains(github.event.issue.labels.*.name, 'claude:awaiting-clarification'))) ||
         (github.event_name == 'pull_request_review_comment' &&
@@ -173,11 +174,13 @@ jobs:
       SOURCE_COMMENT: ${{ needs.route.outputs.source_comment }}
       DEFAULT_BRANCH: ${{ github.event.repository.default_branch }}
     steps:
-      - name: Load usage-recovery script (from this workflow's commit)
+      - name: Load pipeline scripts (from this workflow's commit)
         run: |
-          gh api "repos/$REPO/contents/.github/scripts/claude-usage.sh?ref=$GITHUB_WORKFLOW_SHA" --jq .content \
-            | base64 -d > "$RUNNER_TEMP/claude-usage.sh"
-          chmod +x "$RUNNER_TEMP/claude-usage.sh"
+          for f in claude-usage.sh request-codex-review.sh; do
+            gh api "repos/$REPO/contents/.github/scripts/$f?ref=$GITHUB_WORKFLOW_SHA" --jq .content \
+              | base64 -d > "$RUNNER_TEMP/$f"
+            chmod +x "$RUNNER_TEMP/$f"
+          done
 
       # Runs once this job holds the per-issue lock. route decided before the
       # lock, so a request queued behind a run that has since opened a PR must
@@ -351,6 +354,7 @@ jobs:
           "$RUNNER_TEMP/claude-usage.sh" finish
 
       - name: Ask for clarification, or open the pull request
+        id: post
         if: always() && steps.classify.outputs.category == 'success'
         env:
           RESULT: ${{ steps.claude.outputs.structured_output || steps.claude_resume.outputs.structured_output }}
@@ -385,7 +389,7 @@ jobs:
             after=$(gh pr view "$NUMBER" -R "$REPO" --json headRefOid --jq .headRefOid)
             if [ -n "$HEAD_BEFORE" ] && [ "$after" != "$HEAD_BEFORE" ]; then
               gh workflow run claude-code-review.yml -R "$REPO" --ref "$DEFAULT_BRANCH" -f pr_number="$NUMBER"
-              gh pr comment "$NUMBER" -R "$REPO" --body "@codex review"
+              echo "codex_pr=$NUMBER" >> "$GITHUB_OUTPUT"  # requested by the next step
             fi
             exit 0
           fi
@@ -428,7 +432,21 @@ jobs:
           # PRs opened with GITHUB_TOKEN do not trigger workflows, so start the
           # reviews explicitly.
           gh workflow run claude-code-review.yml -R "$REPO" --ref "$DEFAULT_BRANCH" -f pr_number="$pr_number"
-          gh pr comment "$pr_number" -R "$REPO" --body "@codex review"
+          echo "codex_pr=$pr_number" >> "$GITHUB_OUTPUT"  # requested by the next step
+
+      # The only step that receives CODEX_REVIEW_TOKEN. It runs one script from
+      # this workflow's commit, after Claude has finished; the token is never in
+      # Claude's environment, job env or the log. A missing or invalid token is
+      # reported (annotation, summary, PR comment) without failing the pipeline.
+      - name: Request Codex review
+        if: ${{ !cancelled() && steps.post.outputs.codex_pr != '' }}
+        continue-on-error: true
+        env:
+          CODEX_REVIEW_TOKEN: ${{ secrets.CODEX_REVIEW_TOKEN }}
+          PR_NUMBER: ${{ steps.post.outputs.codex_pr }}
+          CODEX_BOT: ${{ vars.CODEX_BOT_LOGIN || 'chatgpt-codex-connector[bot]' }}
+          RUN_URL: ${{ github.server_url }}/${{ github.repository }}/actions/runs/${{ github.run_id }}
+        run: '"$RUNNER_TEMP/request-codex-review.sh"'
 
       # Usage limits pause the task and leave the job green; every other failure
       # (authentication, infrastructure, programming) stays a visible failure.

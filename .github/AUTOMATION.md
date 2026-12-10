@@ -23,6 +23,7 @@ Nothing in the pipeline merges or deploys. A person reviews and merges every PR.
 | `workflows/claude-usage-resume.yml` | Every 15 minutes: resumes at most one task paused by a usage limit. |
 | `workflows/pipeline-checks.yml` | On PRs touching `.github/`: static checks and offline tests. |
 | `scripts/claude-usage.sh` | Usage-limit detection, checkpoint, pause/resume state, scheduler. |
+| `scripts/request-codex-review.sh` | Posts `@codex review` with `CODEX_REVIEW_TOKEN`. It is the only code that sees that token. |
 | `scripts/validate-pipeline.sh` | Validation (syntax, references, policy) plus `test-claude-usage.sh`. |
 
 All Claude runs use the existing `CLAUDE_CODE_OAUTH_TOKEN` secret (your Claude subscription).
@@ -57,6 +58,34 @@ All Claude runs use the existing `CLAUDE_CODE_OAUTH_TOKEN` secret (your Claude s
   ignored, comment again: a queued run can be replaced by a newer one.
 - **Queued requests:** if a second request on an issue waits while the first run opens a PR, it is handed
   to that PR once it gets its turn, instead of being implemented again on a new branch.
+
+## Codex review requests
+
+Codex reviews a new PR automatically. After Claude pushes new work (a correction, a follow-up or saved
+progress), the pipeline asks for a new review by commenting `@codex review`.
+
+- **Where the token is used.** The steps that decide a review is needed (`claude.yml` *Ask for
+  clarification, or open the pull request*, `claude-autofix.yml` *Report…*) only output the PR number
+  (`codex_pr`). A dedicated **Request Codex review** step then receives `CODEX_REVIEW_TOKEN` and runs
+  `request-codex-review.sh`, loaded from the workflow's own commit (never from a PR branch). It runs
+  after Claude has finished. The token is never in Claude's environment, in job or workflow `env`, or
+  in the log: the script never traces or prints it, and GitHub masks it. Everything else, including
+  reads and failure reports, uses `GITHUB_TOKEN`. `test-workflow-steps.sh` enforces this confinement.
+- **No duplicates.** One request per PR commit. Nothing is posted if a request for the current head
+  already exists (from someone with write access, or the token's user), or if Codex has already
+  reviewed that commit. Lookups read the whole API response before searching it. A reader that stops
+  early (`grep -q`, `head`) would make `gh` fail with SIGPIPE under `pipefail` and turn a match into a
+  miss. A failed lookup stops the step instead of posting. `test-workflow-steps.sh` bans that pattern
+  in all pipeline code.
+- **No loops.** Unlike `GITHUB_TOKEN` comments, a comment made with a personal token starts workflows.
+  Each request carries `<!-- claude-pipeline:codex-request sha=… -->`, and `claude.yml` ignores
+  comments with that marker, so a request can never start a Claude run, even on an item waiting for
+  clarification. Codex reviews still feed back only through the gated correction workflow, which has
+  its 3-round limit.
+- **Missing or invalid token.** The request step reports it clearly, with an error annotation, a
+  job-summary entry and one PR comment per problem (missing, rejected, or without permission). It
+  then stops without failing the pipeline (`continue-on-error`): Claude Code Review, corrections,
+  clarification and usage-limit recovery carry on.
 
 ## Usage-limit recovery
 
@@ -145,7 +174,11 @@ scheduler sends, values cut short by an unquoted ` #`, and the policy rules. It 
 - `test-claude-usage.sh`: detection, scheduling, checkpointing and `finish`/`tick` against a mocked
   GitHub.
 - `test-workflow-steps.sh`: workflow shell steps extracted from the YAML and run against a
-  fixture-backed `gh` (`testlib/gh`). It includes regression tests for each review finding.
+  fixture-backed `gh` (`testlib/gh`). It includes regression tests for each review finding and the
+  `CODEX_REVIEW_TOKEN` confinement audit.
+- `test-codex-request.sh`: the Codex request with a valid, missing, rejected or under-privileged
+  token. It covers duplicates, and checks that the secret never appears in output, summaries or
+  comments.
 
 **Expected on this PR:** *Claude Code Review* shows the action skipping itself, because the PR
 changes the workflow file. This is classified as `skipped` and does not fail the job.
@@ -155,10 +188,14 @@ changes the workflow file. This is classified as `skipped` and does not fail the
 1. **Settings → Actions → General → Workflow permissions:** enable
    *Allow GitHub Actions to create and approve pull requests* (needed to open the PR with `GITHUB_TOKEN`).
 2. **Codex:** install the Codex GitHub integration for this repository and turn on **automatic code reviews**
-   in Codex settings. The pipeline also comments `@codex review`; Codex may ignore mentions from bots, in
-   which case only the automatic review on PR creation runs.
-3. **Recommended:** protect `main` with a required human review.
-4. If the Codex bot login differs, set the repository variable `CODEX_BOT_LOGIN`
+   in Codex settings. They cover new PRs; the pipeline requests the later reviews (see *Codex review
+   requests*).
+3. **`CODEX_REVIEW_TOKEN`** (Actions secret): a fine-grained personal access token of a user who has
+   Codex connected, limited to this repository, with **Pull requests: Read and write** (the read-only
+   *Metadata* permission is added automatically). Codex ignores `@codex review` from
+   `github-actions[bot]`, so requests are posted as this user.
+4. **Recommended:** protect `main` with a required human review.
+5. If the Codex bot login differs, set the repository variable `CODEX_BOT_LOGIN`
    (default `chatgpt-codex-connector[bot]`).
 
 ## Limitations
