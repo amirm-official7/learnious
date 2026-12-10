@@ -46,8 +46,12 @@ All Claude runs use the existing `CLAUDE_CODE_OAUTH_TOKEN` secret (your Claude s
   usage-limit pause. Only comments from people with write access are used.
 - **No merge or deploy:** no workflow merges, and Claude cannot run `gh pr merge`, `gh release`,
   `gh workflow` or force-push.
+- **One writer per PR:** a human `@claude` run on a PR and automatic corrections share one per-PR lock
+  (`claude-<number>`). They queue behind each other instead of pushing to the branch at the same time.
 - **Clarification:** Claude asks on the issue (or the PR if it has no issue) and waits. Reply in a comment
-  there; no `@claude` needed. Before a PR exists, the reply starts a resume run on the issue; once a PR
+  there; no `@claude` needed. The exception is a person's own PR (a branch that does not start with
+  `claude/`). There the question asks for a reply that mentions `@claude`, because only a mention
+  continues work on such a branch. Before a PR exists, the reply starts a resume run on the issue; once a PR
   exists, it goes to that PR. The waiting label is removed only after Claude has handled the reply, so a
   failed run keeps waiting. This holds on the issue path and the PR path. If a reply seems to be
   ignored, comment again: a queued run can be replaced by a newer one.
@@ -89,7 +93,9 @@ the later one. If no reset time was reported, or it is already past, it retries 
 - Review findings. They stay on the PR, and a resumed correction round reads them from the commit
   that was reviewed, even if a checkpoint commit sits on top.
 
-**How it resumes.** The resumed run is told it was interrupted. Implementations check out the
+**How it resumes.** The resumed run is told it was interrupted. It also gets the PR head from before
+the interrupted run (`base_sha`). So if the work was saved by a checkpoint and the resumed run adds
+nothing, new reviews are still requested for the saved work. Implementations check out the
 existing branch and review `git log`/diff, then continue instead of starting over. A correction
 round finishes the same round. An interrupted review runs again.
 

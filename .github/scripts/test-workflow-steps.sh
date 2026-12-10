@@ -35,6 +35,8 @@ output() { sed -n "s/^$1=//p" <<<"$OUT" | tail -1; }
 reset_mock() {
   export MOCK="$TMP/mock.$RANDOM"; mkdir -p "$MOCK/api"; : > "$MOCK/calls.log"
   export PATH="$HERE/testlib:$PATH" REPO=o/r GH_TOKEN=x CODEX_BOT='chatgpt-codex-connector[bot]' GITHUB_SERVER_URL=https://github.com GITHUB_RUN_ID=1 GITHUB_REPOSITORY=o/r
+  # Step env entries always exist on GitHub, even when empty.
+  export BASE_SHA="" HEAD_BEFORE=""
 }
 fx() { printf '%s' "$2" > "$MOCK/api/${1//\//__}.json"; }  # fx API-PATH JSON
 
@@ -118,6 +120,82 @@ export RUNNER_TEMP="$TMP/rt" IS_PR=true NUMBER=7 BRANCH=claude/issue-3-x SOURCE_
 run_step "$CLAUDE" claude "Usage-limit pause or outcome report"
 check "pause state stores the triggering comment" review_comment:99 "$(jq -r .source_comment "$TMP/inputs.json")"
 check "pause resumes as a follow-up" followup "$(jq -r .mode "$TMP/inputs.json")"
+
+echo "== autofix report: saved checkpoint work is reviewed (Codex, 5ad191a)"
+REPORT="Report, ask for clarification, or request the next review"
+reset_mock; export PR_NUMBER=7 MODE=review ROUND=2 FINDINGS=2 FINDINGS_SHA=aaa ISSUE_NUMBER=3 SOURCE_NUMBER="" \
+  HEAD_SHA=bbb BASE_SHA=aaa RESULT='{"needs_clarification":false,"question":"","summary":"verified"}' OUTCOME=success
+printf '{"headRefOid":"bbb"}' > "$MOCK/pr_7.json"   # checkpoint bbb, no new commit
+run_step "$AUTOFIX" fix "$REPORT"
+check "resumed round with only checkpoint work requests a review" 1 "$(grep -c '^dispatch claude-code-review.yml' "$MOCK/calls.log" || true)"
+check "and asks Codex again" yes "$(jq -r '.[].body' "$MOCK/api/repos__o__r__issues__7__comments.json" | grep -qx '@codex review' && echo yes || echo no)"
+reset_mock; export HEAD_SHA=bbb BASE_SHA=bbb
+printf '{"headRefOid":"bbb"}' > "$MOCK/pr_7.json"
+run_step "$AUTOFIX" fix "$REPORT"
+check "unchanged: no new commit and nothing saved -> no review" 0 "$(grep -c '^dispatch' "$MOCK/calls.log" || true)"
+reset_mock; export HEAD_SHA=bbb BASE_SHA=bbb
+printf '{"headRefOid":"ccc"}' > "$MOCK/pr_7.json"
+run_step "$AUTOFIX" fix "$REPORT"
+check "unchanged: a new commit requests a review" 1 "$(grep -c '^dispatch claude-code-review.yml' "$MOCK/calls.log" || true)"
+check "fix job compares with base_sha, falling back to the head" "\${{ inputs.base_sha || needs.gate.outputs.head_sha }}" \
+  "$(ruby -ryaml -e 'puts YAML.load_file(ARGV[0])["jobs"]["fix"]["env"]["BASE_SHA"]' "$AUTOFIX")"
+
+reset_mock; printf '#!/usr/bin/env bash\nprintf "%%s" "$INPUTS" > "%s/inputs.json"\n' "$TMP" > "$TMP/rt/claude-usage.sh"
+export RUNNER_TEMP="$TMP/rt" PR_NUMBER=7 MODE=review SOURCE_NUMBER="" SOURCE_COMMENT="" ROUND=2 BASE_SHA=aaa CLASSIFICATION='{}'
+run_step "$AUTOFIX" fix "Usage-limit pause or outcome report"
+check "autofix pause stores base_sha" aaa "$(jq -r .base_sha "$TMP/inputs.json")"
+export IS_PR=true NUMBER=7 BRANCH=claude/issue-3-x SOURCE_COMMENT=review_comment:99 HEAD_BEFORE=aaa
+run_step "$CLAUDE" claude "Usage-limit pause or outcome report"
+check "PR follow-up pause stores the head before the run" aaa "$(jq -r .base_sha "$TMP/inputs.json")"
+
+echo "== claude.yml: clarification wording matches the reply path (Codex, 5ad191a)"
+ASK="Ask for clarification, or open the pull request"
+clar() {  # IS_PR head-branch -> last comment body
+  reset_mock; export IS_PR=$1 NUMBER=8 BRANCH="$2" HEAD_BEFORE="" DEFAULT_BRANCH=main \
+    RESULT='{"needs_clarification":true,"question":"Which API?","summary":""}'
+  printf '{"headRefName":"%s"}' "$2" > "$MOCK/pr_8.json"
+  run_step "$CLAUDE" claude "$ASK"
+  jq -r 'last.body' "$MOCK/api/repos__o__r__issues__8__comments.json"
+}
+body=$(clar true feature/task)
+check "human PR: asks for a reply that mentions @claude" yes "$(grep -q 'mentions @claude' <<<"$body" && echo yes || echo no)"
+check "human PR: no plain-reply promise" no "$(grep -q 'no @claude needed' <<<"$body" && echo yes || echo no)"
+check "human PR: the reply path it names starts a run" run "$(reset_mock; export GITHUB_EVENT_NAME=issue_comment NUMBER=8 IS_PR=true COMMENT_BODY='@claude use REST' SOURCE_COMMENT=issue_comment:1 DEFAULT_BRANCH=main
+  fx repos/o/r/issues/8 '{"labels":[{"name":"claude:awaiting-clarification"}]}'; printf '{"headRefName":"feature/task"}' > "$MOCK/pr_8.json"
+  run_step "$CLAUDE" route "Decide how to handle this request"; output route)"
+check "unchanged: pipeline PR keeps plain replies" yes "$(clar true claude/issue-3-x | grep -q 'no @claude needed' && echo yes || echo no)"
+check "unchanged: issue keeps plain replies" yes "$(clar false "" | grep -q 'no @claude needed' && echo yes || echo no)"
+
+echo "== one writer per PR branch (Codex, 5ad191a)"
+lock() {  # FILE -> concurrency group of the PR writer, rendered for PR 7
+  ruby -ryaml -e '
+    y = YAML.load_file(ARGV[0])
+    g = (ARGV[0].end_with?("claude.yml") ? y["jobs"]["claude"]["concurrency"] : y["concurrency"])["group"]
+    puts g.gsub(/\$\{\{\s*(.*?)\s*\}\}/) { $1.split("||").first.strip =~ /needs\.route\.outputs\.number|inputs\.pr_number/ ? "7" : "?" }' "$1"
+}
+check "human @claude runs and corrections share one lock per PR" "$(lock "$CLAUDE")" "$(lock "$AUTOFIX")"
+check "that lock is per PR" claude-7 "$(lock "$AUTOFIX")"
+check "unchanged: Codex relay runs do not take the PR lock" yes "$(grep -q "format('autofix-relay-{0}', github.run_id)" "$AUTOFIX" && echo yes || echo no)"
+
+echo "== earlier fixes (70eeaac), confirmed before resolving their threads"
+reset_mock; export GITHUB_EVENT_NAME=issue_comment NUMBER=4 IS_PR=false COMMENT_BODY='Use the REST API' SOURCE_COMMENT=issue_comment:5 DEFAULT_BRANCH=main
+fx repos/o/r/issues/4 '{"labels":[{"name":"claude:awaiting-clarification"}]}'
+echo '[]' > "$MOCK/pr_list.json"
+run_step "$CLAUDE" route "Decide how to handle this request"
+check "plain reply on an issue without a PR resumes (route=run, resume=true)" run:true "$(output route):$(output resume)"
+check "dispatched resumes are routed to run" run:true "$(reset_mock; echo '[]' > "$MOCK/pr_list.json"; export GITHUB_EVENT_NAME=workflow_dispatch NUMBER=4 COMMENT_BODY=''; run_step "$CLAUDE" route "Decide how to handle this request"; echo "$(output route):$(output resume)")"
+
+reset_mock; export IS_PR=false NUMBER=4 RESUME=false USAGE_RETRY=false SOURCE_COMMENT=issue_comment:5 DEFAULT_BRANCH=main RETRY_BRANCH=""
+echo '[{"number":12,"headRefName":"claude/issue-4-20261210"}]' > "$MOCK/pr_list.json"; fx repos/o/r/issues/4 '{"labels":[]}'
+run_step "$CLAUDE" claude "Recheck for an existing pipeline PR"
+check "after the lock, an existing PR takes the request" true "$(output relay)"
+check "it is handed to that PR as a follow-up with its request" yes "$(grep -q 'dispatch claude-autofix.yml .*pr_number=12 .*mode=followup .*source_comment=issue_comment:5' "$MOCK/calls.log" && echo yes || echo no)"
+reset_mock; echo '[]' > "$MOCK/pr_list.json"
+run_step "$CLAUDE" claude "Recheck for an existing pipeline PR"
+check "without a PR, the implementation runs" false "$(output relay)"
+
+check "reviews do not depend on the action's inline-comment tool" no "$(grep -q 'mcp__github_inline_comment' "$REVIEW" && echo yes || echo no)"
+check "findings are posted by a workflow step with the finding marker" yes "$(ruby -ryaml -e 'y=YAML.load_file(ARGV[0]); s=y["jobs"]["claude-review"]["steps"].find{|x| x["name"]=="Post findings as inline review comments"}; puts(s && s["run"].include?("claude-code-review-finding") ? "yes" : "no")' "$REVIEW")"
 
 echo "== static regressions"
 check "issue titles count as @claude mentions (Codex)" yes "$(ruby -ryaml -e 'y=YAML.load_file(ARGV[0]); s=y["jobs"]["route"]["steps"].find{|x| x["id"]=="decide"}; puts s["env"]["COMMENT_BODY"].include?("github.event.issue.title") ? "yes" : "no"' "$CLAUDE")"

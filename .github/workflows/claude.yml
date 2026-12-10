@@ -151,6 +151,8 @@ jobs:
     needs: route
     if: needs.route.outputs.route == 'run'
     runs-on: ubuntu-latest
+    # Per issue/PR lock, shared with claude-autofix.yml (same group name), so
+    # only one Claude run writes to a PR branch at a time.
     concurrency:
       group: claude-${{ needs.route.outputs.number }}
       cancel-in-progress: false
@@ -324,6 +326,7 @@ jobs:
           BRANCH: ${{ steps.claude.outputs.branch_name || steps.before.outputs.resume_branch }}
           CLASSIFICATION: ${{ steps.classify.outputs.json }}
           CHECKPOINT_SHA: ${{ steps.checkpoint.outputs.checkpoint_sha }}
+          HEAD_BEFORE: ${{ steps.before.outputs.head_sha }}
           RUN_URL: ${{ github.server_url }}/${{ github.repository }}/actions/runs/${{ github.run_id }}
         run: |
           set -euo pipefail
@@ -332,7 +335,8 @@ jobs:
             if [[ "$BRANCH" == claude/* ]]; then
               # @claude on a pipeline PR: the scheduler continues it as a follow-up.
               KIND=pr_followup; WORKFLOW=claude-autofix.yml
-              INPUTS=$(jq -cn --arg n "$NUMBER" --arg c "$SOURCE_COMMENT" '{pr_number:$n, mode:"followup", source_number:$n, source_comment:$c}')
+              INPUTS=$(jq -cn --arg n "$NUMBER" --arg c "$SOURCE_COMMENT" --arg b "$HEAD_BEFORE" \
+                '{pr_number:$n, mode:"followup", source_number:$n, source_comment:$c, base_sha:$b}')
             else
               KIND=notify; WORKFLOW=""; INPUTS='{}'
             fi
@@ -359,7 +363,15 @@ jobs:
           if [ "$needs" = "true" ]; then
             question=$(printf '%s' "$RESULT" | jq -r '.question')
             printf '%s\n\n%s\n\n%s\n' "<!-- claude-clarification -->" "**Claude needs clarification before continuing:**" "$question" > body.md
-            printf '\n_Reply in a comment here (no @claude needed) and the work will continue._\n' >> body.md
+            pr_head=""
+            [ "$IS_PR" = "true" ] && pr_head=$(gh pr view "$NUMBER" -R "$REPO" --json headRefName --jq .headRefName)
+            if [ "$IS_PR" = "true" ] && [[ "$pr_head" != claude/* ]]; then
+              # A person's own PR branch has no plain-reply path (tag mode needs a
+              # mention), so do not promise one.
+              printf '\n_Reply in a comment here that mentions @claude, and the work will continue._\n' >> body.md
+            else
+              printf '\n_Reply in a comment here (no @claude needed) and the work will continue._\n' >> body.md
+            fi
             gh issue comment "$NUMBER" -R "$REPO" --body-file body.md
             gh issue edit "$NUMBER" -R "$REPO" --add-label "$AWAITING_LABEL"
             exit 0

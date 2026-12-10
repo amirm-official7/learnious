@@ -83,7 +83,7 @@ errors << "no claude-code-action steps found" if claude_steps == 0
 # Every workflow the scheduler can dispatch accepts the inputs it sends.
 sent = {
   "claude.yml" => %w[issue_number branch usage_retry],
-  "claude-autofix.yml" => %w[pr_number mode source_number source_comment retry_round usage_retry],
+  "claude-autofix.yml" => %w[pr_number mode source_number source_comment base_sha retry_round usage_retry],
   "claude-code-review.yml" => %w[pr_number usage_retry],
 }
 sent.each do |wf, inputs|

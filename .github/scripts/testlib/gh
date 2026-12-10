@@ -2,6 +2,7 @@
 # Fixture-backed stand-in for the gh CLI, for offline workflow-step tests.
 #   $MOCK/api/<path with / as __>.json   responses for `gh api <path>` (query ignored)
 #   $MOCK/pr_<n>.json                    response for `gh pr view <n> --json ...`
+#   $MOCK/pr_list.json                   response for `gh pr list ...` (default [])
 #   $MOCK/calls.log                      writes: comments, labels, dispatches
 # Comments posted with `gh issue|pr comment` are appended to the fixture for
 # repos/<repo>/issues/<n>/comments, so later reads see them.
@@ -38,6 +39,7 @@ case "${1:-} ${2:-}" in
   "issue comment"|"pr comment") add_comment "$3"; exit 0 ;;
   "issue edit"|"pr edit") edit_labels "$3"; exit 0 ;;
   "pr view") out < "$MOCK/pr_$3.json"; exit 0 ;;
+  "pr list") if [ -f "$MOCK/pr_list.json" ]; then out < "$MOCK/pr_list.json"; else echo '[]' | out; fi; exit 0 ;;
 esac
 if [ "${1:-}" = "api" ]; then
   path=""; skip=false

@@ -31,6 +31,10 @@ on:
         description: "The human request that started a follow-up: issue_comment:ID, review_comment:ID or review:ID"
         required: false
         type: string
+      base_sha:
+        description: "Set by the usage-limit scheduler: PR head before the interrupted run, so saved work still gets reviewed"
+        required: false
+        type: string
       retry_round:
         description: "Set by the usage-limit scheduler: the interrupted round to finish"
         required: false
@@ -43,10 +47,12 @@ on:
   pull_request_review:
     types: [submitted]
 
-# One correction run at a time per PR (gate and fix together); a run that is
-# pushing is never cancelled. Codex relay runs get their own group.
+# One writer at a time per PR: this group has the same name as the claude.yml
+# job for that PR (claude-<number>), so a human @claude run on the PR and an
+# automatic correction queue behind each other instead of pushing at once.
+# A run that is pushing is never cancelled. Codex relay runs get their own group.
 concurrency:
-  group: claude-autofix-${{ inputs.pr_number || format('relay-{0}', github.run_id) }}
+  group: claude-${{ inputs.pr_number || format('autofix-relay-{0}', github.run_id) }}
   cancel-in-progress: false
 
 env:
@@ -109,6 +115,7 @@ jobs:
           USAGE_RETRY: ${{ inputs.usage_retry }}
           RETRY_ROUND: ${{ inputs.retry_round }}
           SOURCE_COMMENT: ${{ inputs.source_comment }}
+          BASE_SHA: ${{ inputs.base_sha }}
         run: |
           set -euo pipefail
           stop() {
@@ -124,6 +131,7 @@ jobs:
           [[ -z "$SOURCE_NUMBER" || "$SOURCE_NUMBER" =~ ^[0-9]+$ ]] || stop "Invalid source number."
           [[ -z "$RETRY_ROUND" || "$RETRY_ROUND" =~ ^[0-9]+$ ]] || stop "Invalid retry round."
           [[ -z "$SOURCE_COMMENT" || "$SOURCE_COMMENT" =~ ^(issue_comment|review_comment|review):[0-9]+$ ]] || stop "Invalid source comment."
+          [[ -z "$BASE_SHA" || "$BASE_SHA" =~ ^[0-9a-f]{7,40}$ ]] || stop "Invalid base sha."
 
           pr=$(gh pr view "$PR_NUMBER" -R "$REPO" --json state,headRefName,headRefOid,isCrossRepository,labels)
           state=$(jq -r .state <<<"$pr")
@@ -240,6 +248,9 @@ jobs:
       FINDINGS_SHA: ${{ needs.gate.outputs.findings_sha }}
       FINDINGS: ${{ needs.gate.outputs.findings }}
       SOURCE_COMMENT: ${{ inputs.source_comment }}
+      # The commit the reviews last saw: for a resumed run, the head before the
+      # interrupted run (a checkpoint may sit on top); otherwise the current head.
+      BASE_SHA: ${{ inputs.base_sha || needs.gate.outputs.head_sha }}
       DEFAULT_BRANCH: ${{ github.event.repository.default_branch }}
     steps:
       - name: Load usage-recovery script (from this workflow's commit)
@@ -373,8 +384,8 @@ jobs:
           set -euo pipefail
           export INPUTS
           INPUTS=$(jq -cn --arg pr "$PR_NUMBER" --arg m "$MODE" --arg s "$SOURCE_NUMBER" --arg r "$ROUND" \
-            --arg c "$SOURCE_COMMENT" \
-            '{pr_number:$pr, mode:$m, source_number:$s, source_comment:$c, retry_round:(if $m == "review" then $r else "" end)}')
+            --arg c "$SOURCE_COMMENT" --arg b "$BASE_SHA" \
+            '{pr_number:$pr, mode:$m, source_number:$s, source_comment:$c, base_sha:$b, retry_round:(if $m == "review" then $r else "" end)}')
           export TASK="Claude correction ($MODE${ROUND:+, round $ROUND/$MAX_ROUNDS}) on PR #$PR_NUMBER"
           "$RUNNER_TEMP/claude-usage.sh" finish
 
@@ -419,7 +430,7 @@ jobs:
               echo "<!-- claude-autofix-handled n=$ROUND sha=$FINDINGS_SHA findings=$FINDINGS -->"
             fi
             if [ "$OUTCOME" = "success" ]; then echo "**$label finished.**"; else echo "**$label failed** — see the workflow run."; fi
-            [ "$after" != "$HEAD_SHA" ] && echo "New commit: \`${after:0:7}\`. Requesting new reviews." || echo "No new commits."
+            [ "$after" != "$BASE_SHA" ] && echo "New commit: \`${after:0:7}\`. Requesting new reviews." || echo "No new commits."
             if [ -n "$summary" ]; then echo; echo "$summary"; fi
             echo; echo "[Workflow run]($GITHUB_SERVER_URL/$REPO/actions/runs/$GITHUB_RUN_ID)"
           } > report.md
@@ -427,7 +438,9 @@ jobs:
 
           # Claude's push does not start workflows, so ask for reviews explicitly.
           # The round limit in the gate ends the cycle.
-          if [ "$after" != "$HEAD_SHA" ]; then
+          # Compared with BASE_SHA, so work saved by a usage-limit checkpoint is
+          # reviewed even if the resumed run adds no further commit.
+          if [ "$after" != "$BASE_SHA" ]; then
             gh workflow run claude-code-review.yml -R "$REPO" --ref "$DEFAULT_BRANCH" -f pr_number="$PR_NUMBER"
             gh pr comment "$PR_NUMBER" -R "$REPO" --body "@codex review"
           fi
