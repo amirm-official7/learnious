@@ -20,6 +20,10 @@ Nothing in the pipeline merges or deploys. A person reviews and merges every PR.
 | `workflows/claude.yml` | Entry point: `@claude` mentions and answers to Claude's questions. Opens the PR. |
 | `workflows/claude-code-review.yml` | Claude Code Review on human PRs and on dispatch for pipeline PRs; hands findings on `claude/*` PRs to autofix. |
 | `workflows/claude-autofix.yml` | Gate (limits, duplicates, findings) and the correction run. Relays Codex reviews. |
+| `workflows/claude-usage-resume.yml` | Every 15 minutes: resumes at most one task paused by a usage limit. |
+| `workflows/pipeline-checks.yml` | On PRs touching `.github/`: static checks and offline tests. |
+| `scripts/claude-usage.sh` | Usage-limit detection, checkpoint, pause/resume state, scheduler. |
+| `scripts/validate-pipeline.sh` | Validation (syntax, references, policy) plus `test-claude-usage.sh`. |
 
 All Claude runs use the existing `CLAUDE_CODE_OAUTH_TOKEN` secret (your Claude subscription).
 
@@ -45,6 +49,82 @@ All Claude runs use the existing `CLAUDE_CODE_OAUTH_TOKEN` secret (your Claude s
 - **Queued requests:** if a second request on an issue waits while the first run opens a PR, it is handed
   to that PR once it gets its turn, instead of being implemented again on a new branch.
 
+## Usage-limit recovery
+
+When a Claude run stops because the subscription's allowance is used up, the task is paused and
+resumed automatically after the allowance resets. Nothing waits on a runner in between.
+
+**Detection.** After every Claude run, `claude-usage.sh classify` reads the action's execution file
+(the Agent SDK's messages) and puts the run in one category:
+
+| Category | Signals | What happens |
+| --- | --- | --- |
+| `usage_limit` | `rate_limit_event` with status `rejected` (`five_hour`, `seven_day`, `seven_day_opus`, `seven_day_sonnet`, other per-model limits), assistant error `rate_limit`, or the SDK's limit text ("You've hit your…") | Pause and resume. The job stays green. |
+| `auth` | `authentication_failed`, `oauth_org_not_allowed`, `account_on_hold`, `verification_required` | Comment, failed job, no retry |
+| `billing` | `billing_error`, out-of-credits messages | Comment, failed job, no retry |
+| `infrastructure` | `overloaded`, `server_error`, no output at all | Comment, failed job, no retry |
+| `error` | Any other failed run (for example `error_max_turns`) | Comment, failed job, no retry |
+
+A run that finished successfully counts as a success, even if it saw limit events along the way
+(for example a 429 that was retried).
+
+**When to resume.** The task resumes after the latest reset time reported for every limit that was
+rejected, plus 2 minutes. So if both the five-hour and the weekly Opus limits were hit, it waits for
+the later one. If no reset time was reported, or it is already past, it retries after 30 min, 1 h,
+2 h, 4 h, then every 6 h. The scheduler checks every 15 minutes, so a task resumes up to about
+15 minutes after its time (longer if GitHub delays scheduled runs).
+
+**What is preserved.**
+- Commits Claude made, plus a `WIP: checkpoint before Claude usage-limit pause` commit of any
+  uncommitted changes. They are pushed to the task's `claude/` branch with `GITHUB_TOKEN`, which does
+  not trigger workflows.
+- The branch, the workflow and inputs to re-run, and the correction round. These are stored in a
+  pipeline comment on the issue or PR (`<!-- claude-usage-state:v1 … -->`).
+- Review findings. They stay on the PR, and a resumed correction round reads them from the commit
+  that was reviewed, even if a checkpoint commit sits on top.
+
+**How it resumes.** The resumed run is told it was interrupted. Implementations check out the
+existing branch and review `git log`/diff, then continue instead of starting over. A correction
+round finishes the same round. An interrupted review runs again.
+
+| Interrupted run | Resumed as |
+| --- | --- |
+| `@claude` implementation of an issue (or a clarification resume) | `claude.yml` dispatch on the same branch. If a PR exists by then, it goes to that PR. |
+| `@claude` on a pipeline PR | `claude-autofix.yml`, `mode=followup` |
+| Correction round | `claude-autofix.yml` with `retry_round`. **Not counted again** toward the 3-round limit. |
+| Claude Code Review | `claude-code-review.yml` |
+| `@claude` on a person's own (non-`claude/`) PR | Not resumable: the comment states when the allowance returns, so you can mention @claude again |
+
+**Duplicates, concurrency and loops.**
+- One scheduler at a time (concurrency group), and it dispatches at most one task per run. It
+  dispatches nothing while another resumed task is still running, because they share one allowance.
+- A task moves from `claude:paused-usage-limit` to `claude:resuming` when it is dispatched, so later
+  runs of the scheduler cannot dispatch it again.
+- While a PR is paused or resuming, new reviews and correction rounds for it are skipped.
+- A task stops retrying after 8 resume attempts or 9 days, whichever comes first. If a resumed run
+  never reports back within 3 hours, it is dispatched again at most twice. Either way the item gets
+  `claude:needs-human`.
+- Only the latest pause on an issue or PR is resumed.
+
+**Never paid, never a different model.** No workflow passes an API key, a `--model`, a
+`--fallback-model` or a `fallbackModel` setting, and `validate-pipeline.sh` enforces this. The
+pipeline never enables extra usage. If the account already has extra usage turned on and a run drew
+on it (`isUsingOverage` in the SDK events), the pipeline posts a warning. It cannot turn extra usage
+off: do that in the Claude account settings.
+
+**Monitoring.**
+- Each pause, resume and outcome is a comment on the issue or PR. It shows the task, the limits and
+  their reset times, when the task resumes, the attempt number and the saved progress.
+- Labels: `claude:paused-usage-limit`, `claude:resuming`, `claude:needs-human`.
+- The issue **"Claude pipeline: usage-limit status"** (label `claude:status`) is created when the
+  first task pauses. The scheduler keeps its table of paused tasks up to date.
+- To resume a task immediately, run *Claude Usage-Limit Resume* manually with the issue or PR number.
+
+**Validation.** `bash .github/scripts/validate-pipeline.sh` runs locally and as *Pipeline Checks* on
+PRs. It checks YAML, the shell syntax of every step, step and job references, the inputs the
+scheduler sends, and the policy rules. It then runs 62 offline tests that cover detection,
+scheduling, checkpointing and a mocked GitHub.
+
 ## One-time setup (outside this PR)
 
 1. **Settings → Actions → General → Workflow permissions:** enable
@@ -64,3 +144,8 @@ All Claude runs use the existing `CLAUDE_CODE_OAUTH_TOKEN` secret (your Claude s
   inline-comment tool is not available in dispatched runs. A finding GitHub will not attach to a file is
   listed in the summary comment only and does not start a correction round.
 - Workflow changes only take effect after they are merged to `main`.
+- Usage-limit detection relies on the Agent SDK's `rate_limit_event` messages and error codes, and on
+  its limit text as a fallback. If a future SDK changes them, runs are classified as `error` (failed,
+  not retried) rather than retried by mistake.
+- GitHub disables scheduled workflows in public repositories after 60 days without activity.
+  Re-enable *Claude Usage-Limit Resume* in the Actions tab if that happens.

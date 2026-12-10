@@ -27,6 +27,15 @@ on:
         description: "Issue or PR where the human wrote (clarification/followup)"
         required: false
         type: string
+      retry_round:
+        description: "Set by the usage-limit scheduler: the interrupted round to finish"
+        required: false
+        type: string
+      usage_retry:
+        description: "Set by the usage-limit scheduler (claude-usage-resume.yml)"
+        required: false
+        default: false
+        type: boolean
   pull_request_review:
     types: [submitted]
 
@@ -40,6 +49,8 @@ env:
   MAX_ROUNDS: 3
   AWAITING_LABEL: "claude:awaiting-clarification"
   NEEDS_HUMAN_LABEL: "claude:needs-human"
+  PAUSED_LABEL: "claude:paused-usage-limit"
+  RESUMING_LABEL: "claude:resuming"
   # Findings are inline comments on the PR's current commit from:
   #  - claude-code-review.yml, posted by github-actions[bot] with FINDING_MARKER
   #  - the Codex bot (override its login with the CODEX_BOT_LOGIN variable)
@@ -80,6 +91,7 @@ jobs:
       head_sha: ${{ steps.check.outputs.head_sha }}
       issue_number: ${{ steps.check.outputs.issue_number }}
       round: ${{ steps.check.outputs.round }}
+      findings_sha: ${{ steps.check.outputs.findings_sha || steps.check.outputs.head_sha }}
     steps:
       - name: Check limits, duplicates and findings
         id: check
@@ -89,11 +101,22 @@ jobs:
           PR_NUMBER: ${{ inputs.pr_number }}
           MODE: ${{ inputs.mode }}
           SOURCE_NUMBER: ${{ inputs.source_number }}
+          USAGE_RETRY: ${{ inputs.usage_retry }}
+          RETRY_ROUND: ${{ inputs.retry_round }}
         run: |
           set -euo pipefail
-          stop() { echo "$1"; echo "proceed=false" >> "$GITHUB_OUTPUT"; exit 0; }
+          stop() {
+            echo "$1"; echo "proceed=false" >> "$GITHUB_OUTPUT"
+            if [ "$USAGE_RETRY" = "true" ] && [[ "$PR_NUMBER" =~ ^[0-9]+$ ]]; then
+              # A resumed task that no longer applies must not stay "resuming".
+              gh issue edit "$PR_NUMBER" -R "$REPO" --remove-label "$RESUMING_LABEL" --remove-label "$PAUSED_LABEL" >/dev/null 2>&1 || true
+              gh pr comment "$PR_NUMBER" -R "$REPO" --body "Resume after the usage limit skipped: $1" >/dev/null 2>&1 || true
+            fi
+            exit 0
+          }
           [[ "$PR_NUMBER" =~ ^[0-9]+$ ]] || stop "Invalid PR number."
           [[ -z "$SOURCE_NUMBER" || "$SOURCE_NUMBER" =~ ^[0-9]+$ ]] || stop "Invalid source number."
+          [[ -z "$RETRY_ROUND" || "$RETRY_ROUND" =~ ^[0-9]+$ ]] || stop "Invalid retry round."
 
           pr=$(gh pr view "$PR_NUMBER" -R "$REPO" --json state,headRefName,headRefOid,isCrossRepository,labels)
           state=$(jq -r .state <<<"$pr")
@@ -125,6 +148,24 @@ jobs:
           case ",$labels," in
             *",$AWAITING_LABEL,"*) stop "Waiting for a human to answer Claude's question." ;;
             *",$NEEDS_HUMAN_LABEL,"*) stop "Automatic corrections are stopped for this PR." ;;
+          esac
+
+          if [ "$USAGE_RETRY" = "true" ]; then
+            # Finish the round a usage limit interrupted. It already has its round
+            # marker, so no new round is counted; the findings it was handed are
+            # read again from the PR.
+            # A WIP checkpoint may sit on top of the reviewed commit, so take the
+            # findings from the commit recorded in the round's marker.
+            fsha=$(gh api --paginate "repos/$REPO/issues/$PR_NUMBER/comments?per_page=100" \
+              --jq '.[] | select(.user.login == "github-actions[bot]") | .body' \
+              | grep -o "<!-- claude-autofix-round n=${RETRY_ROUND:-x} sha=[0-9a-f]*" | tail -1 | sed 's/.*sha=//' || true)
+            echo "findings_sha=${fsha:-$head_sha}" >> "$GITHUB_OUTPUT"
+            echo "round=${RETRY_ROUND:-0}" >> "$GITHUB_OUTPUT"
+            echo "proceed=true" >> "$GITHUB_OUTPUT"
+            exit 0
+          fi
+          case ",$labels," in
+            *",$PAUSED_LABEL,"*|*",$RESUMING_LABEL,"*) stop "Paused for a Claude usage limit; the scheduler resumes it." ;;
           esac
 
           # Findings = top-level inline comments by the reviewers on the current commit.
@@ -160,7 +201,7 @@ jobs:
     if: needs.gate.outputs.proceed == 'true'
     runs-on: ubuntu-latest
     permissions:
-      contents: read
+      contents: write # push a WIP checkpoint if a usage limit interrupts the run
       issues: write
       pull-requests: write
       id-token: write # Claude subscription auth (OIDC -> Claude GitHub App)
@@ -171,11 +212,19 @@ jobs:
       PR_NUMBER: ${{ inputs.pr_number }}
       MODE: ${{ inputs.mode }}
       SOURCE_NUMBER: ${{ inputs.source_number }}
+      USAGE_RETRY: ${{ inputs.usage_retry }}
       ISSUE_NUMBER: ${{ needs.gate.outputs.issue_number }}
       HEAD_REF: ${{ needs.gate.outputs.head_ref }}
       HEAD_SHA: ${{ needs.gate.outputs.head_sha }}
+      FINDINGS_SHA: ${{ needs.gate.outputs.findings_sha }}
       DEFAULT_BRANCH: ${{ github.event.repository.default_branch }}
     steps:
+      - name: Load usage-recovery script (from this workflow's commit)
+        run: |
+          gh api "repos/$REPO/contents/.github/scripts/claude-usage.sh?ref=$GITHUB_WORKFLOW_SHA" --jq .content \
+            | base64 -d > "$RUNNER_TEMP/claude-usage.sh"
+          chmod +x "$RUNNER_TEMP/claude-usage.sh"
+
       - name: Checkout pipeline branch
         uses: actions/checkout@v4
         with:
@@ -190,13 +239,19 @@ jobs:
           {
             echo "# Context for PR #$PR_NUMBER (branch $HEAD_REF, mode $MODE)"
             echo
-            echo "## Review findings on the current commit ($HEAD_SHA)"
+            echo "## Review findings on the reviewed commit ($FINDINGS_SHA)"
+            if [ "$USAGE_RETRY" = "true" ]; then
+              echo
+              echo "**This run continues a correction round that a Claude usage limit interrupted.**"
+              echo "Earlier progress is on the branch (possibly a 'WIP: checkpoint' commit). Check"
+              echo "git log and the current code first, keep what is done, and finish only what is left."
+            fi
             gh api --paginate "repos/$REPO/pulls/$PR_NUMBER/comments?per_page=100" \
-              --jq ".[] | select(.commit_id == \"$HEAD_SHA\" and .in_reply_to_id == null and ((.user.login == \"github-actions[bot]\" and (.body | contains(\"$FINDING_MARKER\"))) or .user.login == \"$CODEX_BOT\")) | \"\n### \(.user.login) on \(.path):\(.line // .original_line)\n\(.body)\""
+              --jq ".[] | select(.commit_id == \"$FINDINGS_SHA\" and .in_reply_to_id == null and ((.user.login == \"github-actions[bot]\" and (.body | contains(\"$FINDING_MARKER\"))) or .user.login == \"$CODEX_BOT\")) | \"\n### \(.user.login) on \(.path):\(.line // .original_line)\n\(.body)\""
             echo
             echo "## Codex review summaries"
             gh api --paginate "repos/$REPO/pulls/$PR_NUMBER/reviews?per_page=100" \
-              --jq ".[] | select(.commit_id == \"$HEAD_SHA\" and .user.login == \"$CODEX_BOT\" and .body != \"\") | \"\n\(.body)\""
+              --jq ".[] | select(.commit_id == \"$FINDINGS_SHA\" and .user.login == \"$CODEX_BOT\" and .body != \"\") | \"\n\(.body)\""
             echo
             echo "## Conversation from people with write access (most recent last)"
             for n in $(printf '%s\n' "$ISSUE_NUMBER" "$SOURCE_NUMBER" "$PR_NUMBER" | grep . | sort -un); do
@@ -209,6 +264,8 @@ jobs:
 
       - name: Run Claude Code
         id: claude
+        # A usage limit is handled below (pause and resume), not as a job failure.
+        continue-on-error: true
         uses: anthropics/claude-code-action@v1
         with:
           claude_code_oauth_token: ${{ secrets.CLAUDE_CODE_OAUTH_TOKEN }}
@@ -243,8 +300,48 @@ jobs:
             --disallowedTools "Bash(gh pr merge:*),Bash(gh release:*),Bash(gh workflow:*),Bash(git push --force:*),Bash(git push -f:*)"
             --json-schema '{"type":"object","properties":{"needs_clarification":{"type":"boolean"},"question":{"type":"string"},"summary":{"type":"string"}},"required":["needs_clarification","question","summary"]}'
 
-      - name: Report, ask for clarification, or request the next review
+      - name: Classify the run
+        id: classify
         if: always() && steps.claude.outcome != 'skipped'
+        env:
+          EXEC_FILE: ${{ steps.claude.outputs.execution_file }}
+          OUTCOME: ${{ steps.claude.outcome }}
+        run: |
+          c=$("$RUNNER_TEMP/claude-usage.sh" classify "$EXEC_FILE" "$OUTCOME")
+          echo "$c" | jq .
+          echo "json=$c" >> "$GITHUB_OUTPUT"
+          echo "category=$(jq -r .category <<<"$c")" >> "$GITHUB_OUTPUT"
+
+      - name: Save progress before pausing
+        id: checkpoint
+        if: always() && steps.classify.outputs.category == 'usage_limit'
+        run: |
+          "$RUNNER_TEMP/claude-usage.sh" checkpoint "$HEAD_REF" | tee cp.txt
+          grep '^checkpoint_sha=' cp.txt >> "$GITHUB_OUTPUT" || true
+
+      # Before the report step, so a review it requests does not see a stale
+      # "resuming" label.
+      - name: Usage-limit pause or outcome report
+        if: always() && steps.classify.outputs.category != ''
+        env:
+          ANCHOR: ${{ inputs.pr_number }}
+          KIND: autofix
+          WORKFLOW: claude-autofix.yml
+          BRANCH: ${{ needs.gate.outputs.head_ref }}
+          CLASSIFICATION: ${{ steps.classify.outputs.json }}
+          CHECKPOINT_SHA: ${{ steps.checkpoint.outputs.checkpoint_sha }}
+          ROUND: ${{ needs.gate.outputs.round }}
+          RUN_URL: ${{ github.server_url }}/${{ github.repository }}/actions/runs/${{ github.run_id }}
+        run: |
+          set -euo pipefail
+          export INPUTS
+          INPUTS=$(jq -cn --arg pr "$PR_NUMBER" --arg m "$MODE" --arg s "$SOURCE_NUMBER" --arg r "$ROUND" \
+            '{pr_number:$pr, mode:$m, source_number:$s, retry_round:(if $m == "review" then $r else "" end)}')
+          export TASK="Claude correction ($MODE${ROUND:+, round $ROUND/$MAX_ROUNDS}) on PR #$PR_NUMBER"
+          "$RUNNER_TEMP/claude-usage.sh" finish
+
+      - name: Report, ask for clarification, or request the next review
+        if: always() && steps.classify.outputs.category == 'success'
         env:
           RESULT: ${{ steps.claude.outputs.structured_output }}
           OUTCOME: ${{ steps.claude.outcome }}
@@ -285,3 +382,13 @@ jobs:
             gh workflow run claude-code-review.yml -R "$REPO" --ref "$DEFAULT_BRANCH" -f pr_number="$PR_NUMBER"
             gh pr comment "$PR_NUMBER" -R "$REPO" --body "@codex review"
           fi
+
+      # Usage limits pause the task and leave the job green; every other failure
+      # (authentication, infrastructure, programming) stays a visible failure.
+      - name: Fail on errors that are not usage limits
+        if: always() && steps.classify.outputs.category != '' && steps.classify.outputs.category != 'success' && steps.classify.outputs.category != 'usage_limit'
+        env:
+          CATEGORY: ${{ steps.classify.outputs.category }}
+        run: |
+          echo "::error::Claude run failed: $CATEGORY (not a usage limit, not retried)"
+          exit 1

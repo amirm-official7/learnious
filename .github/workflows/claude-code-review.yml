@@ -14,6 +14,11 @@ on:
         description: "Pull request number to review"
         required: true
         type: string
+      usage_retry:
+        description: "Set by the usage-limit scheduler (claude-usage-resume.yml)"
+        required: false
+        default: false
+        type: boolean
 
 jobs:
   claude-review:
@@ -31,11 +36,22 @@ jobs:
     permissions:
       contents: read
       pull-requests: write # post the review findings
-      issues: read
+      issues: write # usage-limit status labels and comments
       id-token: write
     outputs:
       pr_number: ${{ steps.pr.outputs.number }}
+      category: ${{ steps.classify.outputs.category }}
+    env:
+      GH_TOKEN: ${{ github.token }}
+      REPO: ${{ github.repository }}
+      USAGE_RETRY: ${{ inputs.usage_retry || false }}
     steps:
+      - name: Load usage-recovery script (from this workflow's commit)
+        run: |
+          gh api "repos/$REPO/contents/.github/scripts/claude-usage.sh?ref=$GITHUB_WORKFLOW_SHA" --jq .content \
+            | base64 -d > "$RUNNER_TEMP/claude-usage.sh"
+          chmod +x "$RUNNER_TEMP/claude-usage.sh"
+
       - name: Resolve pull request
         id: pr
         env:
@@ -44,14 +60,29 @@ jobs:
         run: |
           set -euo pipefail
           [[ "$PR_NUMBER" =~ ^[0-9]+$ ]] || { echo "Invalid PR number"; exit 1; }
-          pr=$(gh pr view "$PR_NUMBER" -R "$GITHUB_REPOSITORY" --json state,headRefOid)
+          pr=$(gh pr view "$PR_NUMBER" -R "$GITHUB_REPOSITORY" --json state,headRefOid,labels)
           state=$(jq -r .state <<<"$pr")
-          [ "$state" = "OPEN" ] || { echo "PR #$PR_NUMBER is $state"; exit 1; }
           echo "number=$PR_NUMBER" >> "$GITHUB_OUTPUT"
+          if [ "$state" != "OPEN" ]; then
+            echo "PR #$PR_NUMBER is $state"
+            if [ "$USAGE_RETRY" = "true" ]; then
+              gh issue edit "$PR_NUMBER" -R "$REPO" --remove-label claude:resuming --remove-label claude:paused-usage-limit >/dev/null 2>&1 || true
+            fi
+            exit 1
+          fi
+          # While a task on this PR is paused for a usage limit, a new review would
+          # only hit the same limit; the resumed task requests one when it is done.
+          if [ "$USAGE_RETRY" != "true" ] && jq -e '[.labels[].name] | any(. == "claude:paused-usage-limit" or . == "claude:resuming")' <<<"$pr" >/dev/null; then
+            echo "PR #$PR_NUMBER is paused for a Claude usage limit; skipping this review."
+            echo "proceed=false" >> "$GITHUB_OUTPUT"
+            exit 0
+          fi
+          echo "proceed=true" >> "$GITHUB_OUTPUT"
           # Review exactly this commit, so findings are attached to the code Claude read.
           echo "head_sha=$(jq -r .headRefOid <<<"$pr")" >> "$GITHUB_OUTPUT"
 
       - name: Checkout pull request
+        if: steps.pr.outputs.proceed == 'true'
         uses: actions/checkout@v4
         with:
           ref: ${{ steps.pr.outputs.head_sha }}
@@ -59,6 +90,9 @@ jobs:
 
       - name: Run Claude Code Review
         id: claude-review
+        if: steps.pr.outputs.proceed == 'true'
+        # A usage limit is handled below (pause and resume), not as a job failure.
+        continue-on-error: true
         uses: anthropics/claude-code-action@v1
         with:
           claude_code_oauth_token: ${{ secrets.CLAUDE_CODE_OAUTH_TOKEN }}
@@ -84,8 +118,32 @@ jobs:
             --disallowedTools "Edit,Write,NotebookEdit,Bash(gh pr comment:*),Bash(gh pr review:*),Bash(gh pr merge:*),Bash(gh api:*),Bash(git push:*),Bash(git commit:*)"
             --json-schema '{"type":"object","properties":{"findings":{"type":"array","items":{"type":"object","properties":{"path":{"type":"string"},"line":{"type":"integer"},"severity":{"type":"string","enum":["high","medium","low"]},"body":{"type":"string"}},"required":["path","line","severity","body"]}}},"required":["findings"]}'
 
+      - name: Classify the run
+        id: classify
+        if: always() && steps.claude-review.outcome != 'skipped' && steps.claude-review.outcome != ''
+        env:
+          EXEC_FILE: ${{ steps.claude-review.outputs.execution_file }}
+          OUTCOME: ${{ steps.claude-review.outcome }}
+        run: |
+          c=$("$RUNNER_TEMP/claude-usage.sh" classify "$EXEC_FILE" "$OUTCOME")
+          echo "$c" | jq .
+          echo "json=$c" >> "$GITHUB_OUTPUT"
+          echo "category=$(jq -r .category <<<"$c")" >> "$GITHUB_OUTPUT"
+
+      - name: Usage-limit pause or outcome report
+        if: always() && steps.classify.outputs.category != ''
+        env:
+          ANCHOR: ${{ steps.pr.outputs.number }}
+          KIND: review
+          WORKFLOW: claude-code-review.yml
+          INPUTS: '{"pr_number":"${{ steps.pr.outputs.number }}"}'
+          TASK: Claude Code Review of PR #${{ steps.pr.outputs.number }}
+          CLASSIFICATION: ${{ steps.classify.outputs.json }}
+          RUN_URL: ${{ github.server_url }}/${{ github.repository }}/actions/runs/${{ github.run_id }}
+        run: '"$RUNNER_TEMP/claude-usage.sh" finish'
+
       - name: Post findings as inline review comments
-        if: steps.claude-review.outcome == 'success'
+        if: steps.classify.outputs.category == 'success'
         env:
           GH_TOKEN: ${{ github.token }}
           PR_NUMBER: ${{ steps.pr.outputs.number }}
@@ -132,8 +190,18 @@ jobs:
           } > summary.md
           gh pr comment "$PR_NUMBER" -R "$GITHUB_REPOSITORY" --body-file summary.md
 
+      - name: Fail on errors that are not usage limits
+        if: always() && steps.classify.outputs.category != '' && steps.classify.outputs.category != 'success' && steps.classify.outputs.category != 'usage_limit'
+        env:
+          CATEGORY: ${{ steps.classify.outputs.category }}
+        run: |
+          echo "::error::Claude review failed: $CATEGORY (not a usage limit, not retried)"
+          exit 1
+
   request-fixes:
     needs: claude-review
+    # Only after a completed review; a paused review hands nothing over.
+    if: needs.claude-review.outputs.category == 'success'
     runs-on: ubuntu-latest
     permissions:
       actions: write
