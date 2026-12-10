@@ -27,6 +27,10 @@ on:
         description: "Issue or PR where the human wrote (clarification/followup)"
         required: false
         type: string
+      source_comment:
+        description: "The human request that started a follow-up: issue_comment:ID, review_comment:ID or review:ID"
+        required: false
+        type: string
       retry_round:
         description: "Set by the usage-limit scheduler: the interrupted round to finish"
         required: false
@@ -92,6 +96,7 @@ jobs:
       issue_number: ${{ steps.check.outputs.issue_number }}
       round: ${{ steps.check.outputs.round }}
       findings_sha: ${{ steps.check.outputs.findings_sha || steps.check.outputs.head_sha }}
+      findings: ${{ steps.check.outputs.findings }}
     steps:
       - name: Check limits, duplicates and findings
         id: check
@@ -103,6 +108,7 @@ jobs:
           SOURCE_NUMBER: ${{ inputs.source_number }}
           USAGE_RETRY: ${{ inputs.usage_retry }}
           RETRY_ROUND: ${{ inputs.retry_round }}
+          SOURCE_COMMENT: ${{ inputs.source_comment }}
         run: |
           set -euo pipefail
           stop() {
@@ -117,6 +123,7 @@ jobs:
           [[ "$PR_NUMBER" =~ ^[0-9]+$ ]] || stop "Invalid PR number."
           [[ -z "$SOURCE_NUMBER" || "$SOURCE_NUMBER" =~ ^[0-9]+$ ]] || stop "Invalid source number."
           [[ -z "$RETRY_ROUND" || "$RETRY_ROUND" =~ ^[0-9]+$ ]] || stop "Invalid retry round."
+          [[ -z "$SOURCE_COMMENT" || "$SOURCE_COMMENT" =~ ^(issue_comment|review_comment|review):[0-9]+$ ]] || stop "Invalid source comment."
 
           pr=$(gh pr view "$PR_NUMBER" -R "$REPO" --json state,headRefName,headRefOid,isCrossRepository,labels)
           state=$(jq -r .state <<<"$pr")
@@ -137,9 +144,16 @@ jobs:
 
           if [ "$MODE" != "review" ]; then
             # A human answered or asked for more: resume, whatever the round count.
-            for n in "$PR_NUMBER" $issue_number $SOURCE_NUMBER; do
-              gh issue edit "$n" -R "$REPO" --remove-label "$AWAITING_LABEL" >/dev/null 2>&1 || true
-            done
+            # The waiting label stays until Claude has handled the answer (removed
+            # in the fix job on success), so if this run fails, replying again
+            # still works. A queued duplicate finds the label gone and stops.
+            if [ "$MODE" = "clarification" ] && [ "$USAGE_RETRY" != "true" ]; then
+              waiting=false
+              for n in "$PR_NUMBER" $issue_number $SOURCE_NUMBER; do
+                if gh api "repos/$REPO/issues/$n" --jq '[.labels[].name] | index(env.AWAITING_LABEL) != null' | grep -qx true; then waiting=true; fi
+              done
+              [ "$waiting" = "true" ] || stop "The answer was already handled by an earlier run."
+            fi
             echo "round=0" >> "$GITHUB_OUTPUT"
             echo "proceed=true" >> "$GITHUB_OUTPUT"
             exit 0
@@ -158,7 +172,9 @@ jobs:
             # findings from the commit recorded in the round's marker.
             fsha=$(gh api --paginate "repos/$REPO/issues/$PR_NUMBER/comments?per_page=100" \
               --jq '.[] | select(.user.login == "github-actions[bot]") | .body' \
-              | grep -o "<!-- claude-autofix-round n=${RETRY_ROUND:-x} sha=[0-9a-f]*" | tail -1 | sed 's/.*sha=//' || true)
+              | grep -o "<!-- claude-autofix-round n=${RETRY_ROUND:-x} sha=[0-9a-f]* findings=[0-9]*" | tail -1 || true)
+            echo "findings=$(sed -E 's/.*findings=//' <<<"$fsha")" >> "$GITHUB_OUTPUT"
+            fsha=$(sed -E 's/.*sha=([0-9a-f]*).*/\1/' <<<"$fsha")
             echo "findings_sha=${fsha:-$head_sha}" >> "$GITHUB_OUTPUT"
             echo "round=${RETRY_ROUND:-0}" >> "$GITHUB_OUTPUT"
             echo "proceed=true" >> "$GITHUB_OUTPUT"
@@ -174,13 +190,17 @@ jobs:
             | awk '{s+=$1} END {print s+0}')
           [ "$findings" -gt 0 ] || stop "No findings on $head_sha."
 
-          # Round markers are only trusted from github-actions[bot].
-          markers=$(gh api --paginate "repos/$REPO/issues/$PR_NUMBER/comments?per_page=100" \
-            --jq '.[] | select(.user.login == "github-actions[bot]") | .body' | grep -o '<!-- claude-autofix-round [^>]*-->' || true)
-          rounds=$(grep -c . <<<"$markers" || true)
-          handled=$(grep "sha=$head_sha " <<<"$markers" | sed -E 's/.*findings=([0-9]+).*/\1/' | sort -n | tail -1 || true)
+          # Markers are only trusted from github-actions[bot]. A round marker is
+          # posted when a round starts (it counts toward MAX_ROUNDS); a handled
+          # marker only when Claude finished it. Duplicates are judged on handled
+          # markers, so a round that failed can be retried by the next dispatch.
+          bodies=$(gh api --paginate "repos/$REPO/issues/$PR_NUMBER/comments?per_page=100" \
+            --jq '.[] | select(.user.login == "github-actions[bot]") | .body')
+          rounds=$(grep -o '<!-- claude-autofix-round [^>]*-->' <<<"$bodies" | grep -c . || true)
+          handled=$(grep -o '<!-- claude-autofix-handled [^>]*-->' <<<"$bodies" | grep "sha=$head_sha " \
+            | sed -E 's/.*findings=([0-9]+).*/\1/' | sort -n | tail -1 || true)
           if [ -n "$handled" ] && [ "$findings" -le "$handled" ]; then
-            stop "Findings on $head_sha were already handed to Claude."
+            stop "Findings on $head_sha were already handled by Claude."
           fi
 
           if [ "$rounds" -ge "$MAX_ROUNDS" ]; then
@@ -194,6 +214,7 @@ jobs:
           gh pr comment "$PR_NUMBER" -R "$REPO" --body "<!-- claude-autofix-round n=$round sha=$head_sha findings=$findings -->
           Automatic correction round $round/$MAX_ROUNDS: handing $findings review finding(s) on \`${head_sha:0:7}\` to Claude."
           echo "round=$round" >> "$GITHUB_OUTPUT"
+          echo "findings=$findings" >> "$GITHUB_OUTPUT"
           echo "proceed=true" >> "$GITHUB_OUTPUT"
 
   fix:
@@ -217,6 +238,8 @@ jobs:
       HEAD_REF: ${{ needs.gate.outputs.head_ref }}
       HEAD_SHA: ${{ needs.gate.outputs.head_sha }}
       FINDINGS_SHA: ${{ needs.gate.outputs.findings_sha }}
+      FINDINGS: ${{ needs.gate.outputs.findings }}
+      SOURCE_COMMENT: ${{ inputs.source_comment }}
       DEFAULT_BRANCH: ${{ github.event.repository.default_branch }}
     steps:
       - name: Load usage-recovery script (from this workflow's commit)
@@ -253,6 +276,20 @@ jobs:
             gh api --paginate "repos/$REPO/pulls/$PR_NUMBER/reviews?per_page=100" \
               --jq ".[] | select(.commit_id == \"$FINDINGS_SHA\" and .user.login == \"$CODEX_BOT\" and .body != \"\") | \"\n\(.body)\""
             echo
+            if [ -n "$SOURCE_COMMENT" ]; then
+              # The exact request that started this follow-up (also kept when a
+              # usage limit interrupts it), including inline review comments.
+              echo "## The request to handle"
+              id=${SOURCE_COMMENT#*:}
+              case "$SOURCE_COMMENT" in
+                issue_comment:*) url="repos/$REPO/issues/comments/$id" ;;
+                review_comment:*) url="repos/$REPO/pulls/comments/$id" ;;
+                review:*) url="repos/$REPO/pulls/$PR_NUMBER/reviews/$id" ;;
+              esac
+              gh api "$url" --jq 'select(.author_association == "OWNER" or .author_association == "MEMBER" or .author_association == "COLLABORATOR")
+                | "\n**\(.user.login)**" + (if .path then " on \(.path):\(.line // .original_line)\n```diff\n\(.diff_hunk)\n```" else "" end) + "\n\(.body)"' || echo "(could not load $SOURCE_COMMENT)"
+              echo
+            fi
             echo "## Conversation from people with write access (most recent last)"
             for n in $(printf '%s\n' "$ISSUE_NUMBER" "$SOURCE_NUMBER" "$PR_NUMBER" | grep . | sort -un); do
               echo; echo "### #$n"
@@ -336,7 +373,8 @@ jobs:
           set -euo pipefail
           export INPUTS
           INPUTS=$(jq -cn --arg pr "$PR_NUMBER" --arg m "$MODE" --arg s "$SOURCE_NUMBER" --arg r "$ROUND" \
-            '{pr_number:$pr, mode:$m, source_number:$s, retry_round:(if $m == "review" then $r else "" end)}')
+            --arg c "$SOURCE_COMMENT" \
+            '{pr_number:$pr, mode:$m, source_number:$s, source_comment:$c, retry_round:(if $m == "review" then $r else "" end)}')
           export TASK="Claude correction ($MODE${ROUND:+, round $ROUND/$MAX_ROUNDS}) on PR #$PR_NUMBER"
           "$RUNNER_TEMP/claude-usage.sh" finish
 
@@ -349,6 +387,13 @@ jobs:
         run: |
           set -euo pipefail
           after=$(gh pr view "$PR_NUMBER" -R "$REPO" --json headRefOid --jq .headRefOid)
+          # Claude handled the answer or request: stop waiting (re-added below if
+          # Claude asks again).
+          if [ "$MODE" != "review" ]; then
+            for n in $(printf '%s\n' "$PR_NUMBER" "$ISSUE_NUMBER" "$SOURCE_NUMBER" | grep . | sort -u); do
+              gh issue edit "$n" -R "$REPO" --remove-label "$AWAITING_LABEL" >/dev/null 2>&1 || true
+            done
+          fi
           needs=$(printf '%s' "${RESULT:-}" | jq -r '.needs_clarification // false' 2>/dev/null || echo false)
           summary=$(printf '%s' "${RESULT:-}" | jq -r '.summary // ""' 2>/dev/null || true)
 
@@ -369,6 +414,10 @@ jobs:
           label="Claude correction"
           [ "$ROUND" != "0" ] && label="Correction round $ROUND/$MAX_ROUNDS"
           {
+            # Only now are these findings handled; see the gate's duplicate check.
+            if [ "$MODE" = "review" ] && [ -n "$FINDINGS" ]; then
+              echo "<!-- claude-autofix-handled n=$ROUND sha=$FINDINGS_SHA findings=$FINDINGS -->"
+            fi
             if [ "$OUTCOME" = "success" ]; then echo "**$label finished.**"; else echo "**$label failed** — see the workflow run."; fi
             [ "$after" != "$HEAD_SHA" ] && echo "New commit: \`${after:0:7}\`. Requesting new reviews." || echo "No new commits."
             if [ -n "$summary" ]; then echo; echo "$summary"; fi
@@ -386,7 +435,7 @@ jobs:
       # Usage limits pause the task and leave the job green; every other failure
       # (authentication, infrastructure, programming) stays a visible failure.
       - name: Fail on errors that are not usage limits
-        if: always() && steps.classify.outputs.category != '' && steps.classify.outputs.category != 'success' && steps.classify.outputs.category != 'usage_limit'
+        if: always() && steps.classify.outputs.category != '' && steps.classify.outputs.category != 'success' && steps.classify.outputs.category != 'usage_limit' && steps.classify.outputs.category != 'skipped'
         env:
           CATEGORY: ${{ steps.classify.outputs.category }}
         run: |

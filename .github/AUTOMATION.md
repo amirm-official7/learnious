@@ -37,15 +37,20 @@ All Claude runs use the existing `CLAUDE_CODE_OAUTH_TOKEN` secret (your Claude s
   autofix gate allows at most 3 review-driven rounds per PR, counted from markers that only
   `github-actions[bot]` can write.
 - **No duplicates:** one PR per issue (checked before opening; later `@claude` requests on the issue go to
-  the open PR). Findings already handed to Claude for a commit are not handed over again. One correction
-  runs at a time per PR.
+  the open PR). One correction runs at a time per PR. Each round posts a marker when it starts, which
+  counts toward the 3-round limit, and a *handled* marker when Claude finishes it. Findings already
+  handled for a commit are not handed over again. A round that failed is retried by the next review
+  dispatch, but it still counts as one of the 3 rounds.
+- **Follow-ups keep the request:** a follow-up records the exact comment that asked for it (issue
+  comment, inline review comment or review). Claude gets its text, file and line, also after a
+  usage-limit pause. Only comments from people with write access are used.
 - **No merge or deploy:** no workflow merges, and Claude cannot run `gh pr merge`, `gh release`,
   `gh workflow` or force-push.
 - **Clarification:** Claude asks on the issue (or the PR if it has no issue) and waits. Reply in a comment
   there; no `@claude` needed. Before a PR exists, the reply starts a resume run on the issue; once a PR
   exists, it goes to that PR. The waiting label is removed only after Claude has handled the reply, so a
-  failed run keeps waiting. If a reply seems to be ignored, comment again: a queued run can be replaced
-  by a newer one.
+  failed run keeps waiting. This holds on the issue path and the PR path. If a reply seems to be
+  ignored, comment again: a queued run can be replaced by a newer one.
 - **Queued requests:** if a second request on an issue waits while the first run opens a PR, it is handed
   to that PR once it gets its turn, instead of being implemented again on a new branch.
 
@@ -64,6 +69,7 @@ resumed automatically after the allowance resets. Nothing waits on a runner in b
 | `billing` | `billing_error`, out-of-credits messages | Comment, failed job, no retry |
 | `infrastructure` | `overloaded`, `server_error`, no output at all | Comment, failed job, no retry |
 | `error` | Any other failed run (for example `error_max_turns`) | Comment, failed job, no retry |
+| `skipped` | The action exited cleanly without running Claude, for example on a PR that changes the workflow file (it must match `main`), or a fork | A notice only. Not a failure. |
 
 A run that finished successfully counts as a success, even if it saw limit events along the way
 (for example a 429 that was retried).
@@ -122,8 +128,14 @@ off: do that in the Claude account settings.
 
 **Validation.** `bash .github/scripts/validate-pipeline.sh` runs locally and as *Pipeline Checks* on
 PRs. It checks YAML, the shell syntax of every step, step and job references, the inputs the
-scheduler sends, and the policy rules. It then runs 62 offline tests that cover detection,
-scheduling, checkpointing and a mocked GitHub.
+scheduler sends, values cut short by an unquoted ` #`, and the policy rules. It then runs:
+- `test-claude-usage.sh`: detection, scheduling, checkpointing and `finish`/`tick` against a mocked
+  GitHub.
+- `test-workflow-steps.sh`: workflow shell steps extracted from the YAML and run against a
+  fixture-backed `gh` (`testlib/gh`). It includes regression tests for each review finding.
+
+**Expected on this PR:** *Claude Code Review* shows the action skipping itself, because the PR
+changes the workflow file. This is classified as `skipped` and does not fail the job.
 
 ## One-time setup (outside this PR)
 

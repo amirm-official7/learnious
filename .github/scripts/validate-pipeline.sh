@@ -63,6 +63,13 @@ files.each do |f|
     outs = (jobs[jn] || {})["outputs"] || {}
     errors << "#{name}: needs.#{jn}.outputs.#{o} is not declared" unless outs.key?(o)
   end
+  # An unquoted " #" starts a YAML comment and silently cuts the value short.
+  text.each_line.with_index do |l, n|
+    next if l.strip.start_with?("#")
+    if l =~ /^\s*[\w-]+:\s+[^"'"'"'|>\s].*\s#.*\$\{\{/
+      errors << "#{name}:#{n + 1}: unquoted \" #\" truncates this value; quote it"
+    end
+  end
   # Policy: never pay, never merge, never deploy.
   errors << "#{name}: references ANTHROPIC_API_KEY" if text =~ /anthropic_api_key|ANTHROPIC_API_KEY/i
   text.each_line.with_index do |l, n|
@@ -76,7 +83,7 @@ errors << "no claude-code-action steps found" if claude_steps == 0
 # Every workflow the scheduler can dispatch accepts the inputs it sends.
 sent = {
   "claude.yml" => %w[issue_number branch usage_retry],
-  "claude-autofix.yml" => %w[pr_number mode source_number retry_round usage_retry],
+  "claude-autofix.yml" => %w[pr_number mode source_number source_comment retry_round usage_retry],
   "claude-code-review.yml" => %w[pr_number usage_retry],
 }
 sent.each do |wf, inputs|
@@ -100,3 +107,4 @@ end
 
 bash -n .github/scripts/claude-usage.sh
 bash .github/scripts/test-claude-usage.sh
+bash .github/scripts/test-workflow-steps.sh

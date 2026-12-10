@@ -137,7 +137,7 @@ jobs:
           KIND: review
           WORKFLOW: claude-code-review.yml
           INPUTS: '{"pr_number":"${{ steps.pr.outputs.number }}"}'
-          TASK: Claude Code Review of PR #${{ steps.pr.outputs.number }}
+          TASK: "Claude Code Review of PR #${{ steps.pr.outputs.number }}"
           CLASSIFICATION: ${{ steps.classify.outputs.json }}
           RUN_URL: ${{ github.server_url }}/${{ github.repository }}/actions/runs/${{ github.run_id }}
         run: '"$RUNNER_TEMP/claude-usage.sh" finish'
@@ -191,7 +191,7 @@ jobs:
           gh pr comment "$PR_NUMBER" -R "$GITHUB_REPOSITORY" --body-file summary.md
 
       - name: Fail on errors that are not usage limits
-        if: always() && steps.classify.outputs.category != '' && steps.classify.outputs.category != 'success' && steps.classify.outputs.category != 'usage_limit'
+        if: always() && steps.classify.outputs.category != '' && steps.classify.outputs.category != 'success' && steps.classify.outputs.category != 'usage_limit' && steps.classify.outputs.category != 'skipped'
         env:
           CATEGORY: ${{ steps.classify.outputs.category }}
         run: |

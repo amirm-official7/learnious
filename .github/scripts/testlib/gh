@@ -1,0 +1,53 @@
+#!/usr/bin/env bash
+# Fixture-backed stand-in for the gh CLI, for offline workflow-step tests.
+#   $MOCK/api/<path with / as __>.json   responses for `gh api <path>` (query ignored)
+#   $MOCK/pr_<n>.json                    response for `gh pr view <n> --json ...`
+#   $MOCK/calls.log                      writes: comments, labels, dispatches
+# Comments posted with `gh issue|pr comment` are appended to the fixture for
+# repos/<repo>/issues/<n>/comments, so later reads see them.
+set -euo pipefail
+log() { printf '%s\n' "$*" >> "$MOCK/calls.log"; }
+fixture() { local p=${1%%\?*}; echo "$MOCK/api/${p//\//__}.json"; }
+args=("$@"); jqexpr=""; bodyfile=""; body=""; adds=(); rems=(); repo=${REPO:-o/r}
+for ((i = 0; i < ${#args[@]}; i++)); do
+  case "${args[$i]}" in
+    --jq) jqexpr=${args[$((i + 1))]} ;;
+    --body-file) bodyfile=${args[$((i + 1))]} ;;
+    --body) body=${args[$((i + 1))]} ;;
+    --add-label) adds+=("${args[$((i + 1))]}") ;;
+    --remove-label) rems+=("${args[$((i + 1))]}") ;;
+    -R) repo=${args[$((i + 1))]} ;;
+  esac
+done
+out() { if [ -n "$jqexpr" ]; then jq -r "$jqexpr"; else cat; fi; }
+add_comment() {
+  local f; f=$(fixture "repos/$repo/issues/$1/comments"); [ -f "$f" ] || echo '[]' > "$f"
+  [ -n "$bodyfile" ] && body=$(cat "$bodyfile")
+  jq --arg b "$body" '. + [{user: {login: "github-actions[bot]"}, author_association: "NONE", body: $b, created_at: "2026-01-01T00:00:00Z"}]' "$f" > "$f.tmp" && mv "$f.tmp" "$f"
+  log "comment $1"
+}
+edit_labels() {
+  local f; f=$(fixture "repos/$repo/issues/$1"); [ -f "$f" ] || echo '{"labels":[]}' > "$f"
+  local l
+  for l in "${rems[@]+"${rems[@]}"}"; do log "unlabel $1 $l"; jq --arg l "$l" '.labels |= map(select(.name != $l))' "$f" > "$f.tmp" && mv "$f.tmp" "$f"; done
+  for l in "${adds[@]+"${adds[@]}"}"; do log "label $1 $l"; jq --arg l "$l" '.labels += [{name: $l}]' "$f" > "$f.tmp" && mv "$f.tmp" "$f"; done
+}
+case "${1:-} ${2:-}" in
+  "label create") exit 0 ;;
+  "workflow run") log "dispatch ${*:3}"; exit 0 ;;
+  "issue comment"|"pr comment") add_comment "$3"; exit 0 ;;
+  "issue edit"|"pr edit") edit_labels "$3"; exit 0 ;;
+  "pr view") out < "$MOCK/pr_$3.json"; exit 0 ;;
+esac
+if [ "${1:-}" = "api" ]; then
+  path=""; skip=false
+  for a in "${args[@]:1}"; do
+    if $skip; then skip=false; continue; fi
+    case "$a" in --jq|-f|-F|--input|-X|-H) skip=true ;; --*) ;; *) [ -z "$path" ] && path=$a ;; esac
+  done
+  f=$(fixture "$path")
+  if [ -f "$f" ]; then out < "$f"; exit 0; fi
+  case "$path" in */comments*|*/reviews*) echo '[]' | out; exit 0 ;; esac
+  echo "gh mock: no fixture for $path" >&2; exit 1
+fi
+echo "gh mock: unsupported: $*" >&2; exit 1

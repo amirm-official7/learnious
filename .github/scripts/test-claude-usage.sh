@@ -68,6 +68,11 @@ printf '' > "$TMP/empty.json"
 check "no execution file is infrastructure" infrastructure "$("$SCRIPT" classify "$TMP/empty.json" failure | jq -r .category)"
 check "missing file path is infrastructure" infrastructure "$("$SCRIPT" classify "" failure | jq -r .category)"
 
+# Regression (PR #5 review failure): the action skipped itself (workflow file
+# differs from the default branch) and exited cleanly with no messages.
+check "skipped action (no output, success) is skipped" skipped "$("$SCRIPT" classify "$TMP/empty.json" success | jq -r .category)"
+check "skipped action without a file path is skipped" skipped "$("$SCRIPT" classify "" success | jq -r .category)"
+
 r=$(classify '[{"type":"result","subtype":"error_max_turns","is_error":true}]')
 check "programming/run error is separate" "error:error_max_turns" "$(field '"\(.category):\(.detail)"' "$r")"
 
@@ -236,6 +241,29 @@ check "no concurrent retries: #21 waits while #22 is resuming" 0 "$(grep -c '^di
 ANCHOR=30 KIND=notify CLASSIFICATION=$LIMIT "$SCRIPT" finish >/dev/null
 check "notify: not paused" no "$(has_label 30 claude:paused-usage-limit)"
 check "notify: reset time reported" yes "$(jq -r 'last.body' "$MOCK/comments_30.json" | grep -q 'Allowance returns after' && echo yes || echo no)"
+
+# Regression (Codex, PR #5): finish must exit 0 whenever reporting worked, or the
+# workflow skips posting findings and the jobs that depend on it.
+for case in "success:false" "success:true" "skipped:false" "skipped:true" "auth:false" "billing:false" \
+            "infrastructure:false" "error:false" "usage_limit:false"; do
+  cat=${case%%:*}; retry=${case##*:}
+  case "$cat" in
+    success) c=$(classify "[$ok_result]" success) ;;
+    skipped) c=$("$SCRIPT" classify "" success) ;;
+    auth) c=$(classify "[$(asst_err authentication_failed),$err_result]") ;;
+    billing) c=$(classify "[$(asst_err billing_error),$err_result]") ;;
+    infrastructure) c=$(classify "[$(asst_err server_error),$err_result]") ;;
+    error) c=$(classify '[{"type":"result","subtype":"error_max_turns","is_error":true}]') ;;
+    usage_limit) c=$LIMIT ;;
+  esac
+  rc=0; ANCHOR=40 KIND=review WORKFLOW=claude-code-review.yml INPUTS='{"pr_number":"40"}' USAGE_RETRY=$retry \
+    CLASSIFICATION=$c "$SCRIPT" finish >/dev/null 2>&1 || rc=$?
+  check "finish exits 0 for $cat (usage_retry=$retry)" 0 "$rc"
+done
+before=$(jq length "$MOCK/comments_41.json" 2>/dev/null || echo 0)
+ANCHOR=41 USAGE_RETRY=false CLASSIFICATION=$(classify "[$ok_result]" success) "$SCRIPT" finish >/dev/null
+ANCHOR=41 USAGE_RETRY=false CLASSIFICATION=$("$SCRIPT" classify "" success) "$SCRIPT" finish >/dev/null
+check "plain success and skipped runs post nothing" "$before" "$(jq length "$MOCK/comments_41.json" 2>/dev/null || echo 0)"
 
 echo "== $pass passed, $fail failed"
 [ "$fail" -eq 0 ]

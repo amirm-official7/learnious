@@ -58,7 +58,11 @@ classify() {
     # (for example a retried 429). Only a failed run is classified further.
     | ( $result == null or $result.is_error == true or ($outcome != "" and $outcome != "success") ) as $failed
     | ( ($errors | last) as $last_error
-        | if ($failed | not) then "success"
+        # The action exited cleanly without running Claude: it skips itself, for
+        # example when a PR changes the workflow file (it must match the default
+        # branch), or for forks. Nothing ran, so nothing failed.
+        | if ($m | length) == 0 and $outcome == "success" then "skipped"
+          elif ($failed | not) then "success"
           elif any($errors[]; . == "authentication_failed" or . == "oauth_org_not_allowed"
                  or . == "account_on_hold" or . == "verification_required") then "auth"
           elif any($errors[]; . == "billing_error")
@@ -223,7 +227,15 @@ The task continues from where it stopped once the scheduler's next check (every 
   local detail; detail=$(jq -r '.detail // ""' <<<"$CLASSIFICATION")
   case "$category" in
     success)
-      [ "${USAGE_RETRY:-false}" = "true" ] && gh issue comment "$ANCHOR" -R "$REPO" --body "**Resumed after the usage limit and finished:** $TASK. [Run]($RUN_URL)" >/dev/null
+      if [ "${USAGE_RETRY:-false}" = "true" ]; then
+        gh issue comment "$ANCHOR" -R "$REPO" --body "**Resumed after the usage limit and finished:** $TASK. [Run]($RUN_URL)" >/dev/null
+      fi
+      ;;
+    skipped)
+      echo "::notice::Claude did not run (the action skipped itself, for example because this PR changes the workflow file)."
+      if [ "${USAGE_RETRY:-false}" = "true" ]; then
+        gh issue comment "$ANCHOR" -R "$REPO" --body "Resume after the usage limit did not start Claude (the action skipped the run): $TASK. Mention @claude to continue. [Run]($RUN_URL)" >/dev/null
+      fi
       ;;
     auth)
       gh issue comment "$ANCHOR" -R "$REPO" --body "**Claude authentication failed** ($detail): $TASK. This is not a usage limit and will not be retried. Check the \`CLAUDE_CODE_OAUTH_TOKEN\` secret (\`claude setup-token\`), then mention @claude. [Run]($RUN_URL)" >/dev/null ;;
@@ -234,6 +246,8 @@ The task continues from where it stopped once the scheduler's next check (every 
     error)
       gh issue comment "$ANCHOR" -R "$REPO" --body "**Claude run failed** (${detail:-error}): $TASK. This is not a usage limit and will not be retried automatically. [Run]($RUN_URL)" >/dev/null ;;
   esac
+  # Reporting succeeded. The workflow decides separately whether the run failed.
+  return 0
 }
 
 # -------------------------------------------------------------------- tick

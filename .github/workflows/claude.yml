@@ -72,6 +72,7 @@ jobs:
       number: ${{ steps.decide.outputs.number }}
       is_pr: ${{ steps.decide.outputs.is_pr }}
       resume: ${{ steps.decide.outputs.resume }}
+      source_comment: ${{ steps.decide.outputs.source_comment }}
     steps:
       - name: Decide how to handle this request
         id: decide
@@ -81,12 +82,17 @@ jobs:
           DEFAULT_BRANCH: ${{ github.event.repository.default_branch }}
           NUMBER: ${{ github.event.issue.number || github.event.pull_request.number || inputs.issue_number }}
           IS_PR: ${{ github.event.pull_request != null || github.event.issue.pull_request != null }}
-          COMMENT_BODY: ${{ github.event.comment.body || github.event.review.body || github.event.issue.body }}
+          # For issue events the title is a trigger too, as in the job condition.
+          COMMENT_BODY: ${{ github.event_name == 'issues' && format('{0} {1}', github.event.issue.title, github.event.issue.body) || github.event.comment.body || github.event.review.body }}
+          # The exact request, so a follow-up (or its resume after a usage limit)
+          # still has it, including inline review comments.
+          SOURCE_COMMENT: ${{ github.event_name == 'issue_comment' && format('issue_comment:{0}', github.event.comment.id) || github.event_name == 'pull_request_review_comment' && format('review_comment:{0}', github.event.comment.id) || github.event_name == 'pull_request_review' && format('review:{0}', github.event.review.id) || '' }}
         run: |
           set -euo pipefail
           [[ "$NUMBER" =~ ^[0-9]+$ ]] || { echo "Invalid issue number"; exit 1; }
           echo "number=$NUMBER" >> "$GITHUB_OUTPUT"
           echo "is_pr=$IS_PR" >> "$GITHUB_OUTPUT"
+          echo "source_comment=$SOURCE_COMMENT" >> "$GITHUB_OUTPUT"
           if [ "$GITHUB_EVENT_NAME" = "workflow_dispatch" ]; then
             # Continue an interrupted implementation (the claude job rechecks
             # for an existing PR once it holds the issue's lock).
@@ -136,7 +142,7 @@ jobs:
           if [ "$route" = "relay" ]; then
             echo "Handing request on #$NUMBER to open PR #$target ($mode)"
             gh workflow run claude-autofix.yml -R "$REPO" --ref "$DEFAULT_BRANCH" \
-              -f pr_number="$target" -f mode="$mode" -f source_number="$NUMBER"
+              -f pr_number="$target" -f mode="$mode" -f source_number="$NUMBER" -f source_comment="$SOURCE_COMMENT"
           fi
           echo "route=$route" >> "$GITHUB_OUTPUT"
           echo "resume=$resume" >> "$GITHUB_OUTPUT"
@@ -162,6 +168,7 @@ jobs:
       RESUME: ${{ needs.route.outputs.resume }}
       USAGE_RETRY: ${{ inputs.usage_retry || false }}
       RETRY_BRANCH: ${{ inputs.branch }}
+      SOURCE_COMMENT: ${{ needs.route.outputs.source_comment }}
       DEFAULT_BRANCH: ${{ github.event.repository.default_branch }}
     steps:
       - name: Load usage-recovery script (from this workflow's commit)
@@ -193,7 +200,7 @@ jobs:
             case ",$labels," in *",$AWAITING_LABEL,"*) mode=clarification ;; esac
             echo "PR #$existing was opened while this request waited; handing it over ($mode)."
             gh workflow run claude-autofix.yml -R "$REPO" --ref "$DEFAULT_BRANCH" \
-              -f pr_number="$existing" -f mode="$mode" -f source_number="$NUMBER"
+              -f pr_number="$existing" -f mode="$mode" -f source_number="$NUMBER" -f source_comment="$SOURCE_COMMENT"
             if [ "$USAGE_RETRY" = "true" ]; then
               gh issue edit "$NUMBER" -R "$REPO" --remove-label claude:resuming --remove-label claude:paused-usage-limit >/dev/null 2>&1 || true
               gh issue comment "$NUMBER" -R "$REPO" --body "Resumed after the usage limit: PR #$existing already exists for this issue, so the task continues there." >/dev/null
@@ -325,7 +332,7 @@ jobs:
             if [[ "$BRANCH" == claude/* ]]; then
               # @claude on a pipeline PR: the scheduler continues it as a follow-up.
               KIND=pr_followup; WORKFLOW=claude-autofix.yml
-              INPUTS=$(jq -cn --arg n "$NUMBER" '{pr_number:$n, mode:"followup", source_number:$n}')
+              INPUTS=$(jq -cn --arg n "$NUMBER" --arg c "$SOURCE_COMMENT" '{pr_number:$n, mode:"followup", source_number:$n, source_comment:$c}')
             else
               KIND=notify; WORKFLOW=""; INPUTS='{}'
             fi
@@ -412,7 +419,7 @@ jobs:
       # Usage limits pause the task and leave the job green; every other failure
       # (authentication, infrastructure, programming) stays a visible failure.
       - name: Fail on errors that are not usage limits
-        if: always() && steps.classify.outputs.category != '' && steps.classify.outputs.category != 'success' && steps.classify.outputs.category != 'usage_limit'
+        if: always() && steps.classify.outputs.category != '' && steps.classify.outputs.category != 'success' && steps.classify.outputs.category != 'usage_limit' && steps.classify.outputs.category != 'skipped'
         env:
           CATEGORY: ${{ steps.classify.outputs.category }}
         run: |
