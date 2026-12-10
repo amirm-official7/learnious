@@ -8,7 +8,13 @@ HERE=$(cd "$(dirname "$0")" && pwd)
 WF=${1:-$HERE/../workflows}
 TMP=$(mktemp -d); trap 'rm -rf "$TMP"' EXIT
 pass=0; fail=0
-check() { if [ "$2" = "$3" ]; then pass=$((pass + 1)); else fail=$((fail + 1)); echo "FAIL: $1: expected [$2] got [$3]"; fi; }
+check() {
+  if [ "$2" = "$3" ]; then pass=$((pass + 1)); return; fi
+  fail=$((fail + 1)); echo "FAIL: $1: expected [$2] got [$3]"
+  # Show what the step printed, so failures on other platforms (CI) are diagnosable.
+  [ -n "${STDOUT:-}" ] && tail -n 6 <<<"$STDOUT" | sed 's/^/    | /'
+  return 0
+}
 
 # step FILE JOB STEP-NAME -> prints the step's run script
 step() {
