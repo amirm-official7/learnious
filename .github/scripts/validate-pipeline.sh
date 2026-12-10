@@ -51,6 +51,14 @@ files.each do |f|
         errors << "#{label}: grants shell tools without denying merge/release/force-push"
       end
     end
+    # The checkpoint commits the whole worktree, so its step may only write
+    # outside it (RUNNER_TEMP, GITHUB_OUTPUT).
+    steps.select { |st| st["name"] == "Save progress before pausing" }.each do |st|
+      st["run"].to_s.scan(/(?:\btee|>>?)\s+("?)([^\s"|;&]+)/).each do |_, target|
+        next if target.start_with?("$RUNNER_TEMP", "${RUNNER_TEMP", "$GITHUB_OUTPUT", "/dev/")
+        errors << "#{name} #{jn}: checkpoint step writes #{target} inside the worktree; use $RUNNER_TEMP"
+      end
+    end
     # Job outputs that reference steps must name real steps.
     (j["outputs"] || {}).each do |k, v|
       v.to_s.scan(/steps\.([A-Za-z0-9_-]+)\./).flatten.each do |sid|

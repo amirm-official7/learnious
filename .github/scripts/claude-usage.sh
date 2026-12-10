@@ -115,14 +115,16 @@ checkpoint() {
   # Push with the workflow token (the Claude App token is already revoked).
   # GITHUB_TOKEN pushes do not start workflows, so this cannot loop.
   local remote=${CHECKPOINT_REMOTE:-"https://x-access-token:${GH_TOKEN}@github.com/${REPO}.git"}
-  if git -c credential.helper= push -q "$remote" "HEAD:refs/heads/$branch" 2>err.txt; then
+  # Never write into the worktree here: it is the content being checkpointed.
+  local err; err=$(mktemp "${RUNNER_TEMP:-${TMPDIR:-/tmp}}/checkpoint-err.XXXXXX")
+  if git -c credential.helper= push -q "$remote" "HEAD:refs/heads/$branch" 2>"$err"; then
     echo "checkpoint_sha=$(git rev-parse HEAD)"
   else
     echo "Checkpoint push failed (workflow files cannot be pushed with GITHUB_TOKEN):" >&2
-    sed 's/x-access-token:[^@]*@/x-access-token:***@/g' err.txt >&2
+    sed 's/x-access-token:[^@]*@/x-access-token:***@/g' "$err" >&2
     echo "checkpoint_sha="
   fi
-  rm -f err.txt
+  rm -f "$err"
 }
 
 # ------------------------------------------------------------ GitHub state

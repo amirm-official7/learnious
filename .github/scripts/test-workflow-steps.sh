@@ -177,6 +177,37 @@ check "human @claude runs and corrections share one lock per PR" "$(lock "$CLAUD
 check "that lock is per PR" claude-7 "$(lock "$AUTOFIX")"
 check "unchanged: Codex relay runs do not take the PR lock" yes "$(grep -q "format('autofix-relay-{0}', github.run_id)" "$AUTOFIX" && echo yes || echo no)"
 
+echo "== checkpoint step: pipeline output never enters the commit (Codex, c81db48)"
+# ckpt FILE JOB clean|dirty -> runs the real step in a real repo with a local remote
+ckpt() {
+  local d; d=$(mktemp -d "$TMP/ck.XXXX")
+  git init -q --bare "$d/remote.git"; git init -q -b main "$d/work"
+  ( cd "$d/work"; git config user.email t@t; git config user.name t
+    echo base > f; git add f; git commit -qm base; git push -q ../remote.git main
+    git checkout -qb claude/issue-9-x; git push -q ../remote.git claude/issue-9-x
+    [ "$3" = dirty ] && echo half > wip; true )
+  mkdir -p "$d/rt"; cp "$HERE/claude-usage.sh" "$d/rt/"; : > "$d/rt/out"
+  step "$1" "$2" "Save progress before pausing" > "$d/rt/step.sh"
+  ( cd "$d/work"; RUNNER_TEMP="$d/rt" GITHUB_OUTPUT="$d/rt/out" CHECKPOINT_REMOTE=../remote.git \
+      HEAD_REF=claude/issue-9-x BRANCH=claude/issue-9-x REPO=o/r GH_TOKEN=x bash -eo pipefail "$d/rt/step.sh" ) >/dev/null 2>&1
+  CK_FILES=$(git -C "$d/remote.git" ls-tree --name-only claude/issue-9-x | paste -sd, -)
+  CK_COMMITS=$(git -C "$d/remote.git" rev-list --count claude/issue-9-x)
+  CK_STATUS=$(git -C "$d/work" status --porcelain | paste -sd, -)
+  CK_SHA=$(sed -n 's/^checkpoint_sha=//p' "$d/rt/out")
+  CK_TIP=$(git -C "$d/remote.git" rev-parse claude/issue-9-x)
+}
+for wf in "$AUTOFIX:fix" "$CLAUDE:claude"; do
+  f=${wf%:*}; job=${wf##*:}; name=$(basename "$f")
+  ckpt "$f" "$job" clean
+  check "$name: clean tree makes no checkpoint commit" 1 "$CK_COMMITS"
+  check "$name: clean tree pushes only repository files" f "$CK_FILES"
+  check "$name: worktree left clean" "" "$CK_STATUS"
+  ckpt "$f" "$job" dirty
+  check "$name: checkpoint holds only Claude's work" f,wip "$CK_FILES"
+  check "$name: reported sha is the pushed checkpoint" "$CK_TIP" "$CK_SHA"
+  check "$name: worktree left clean after checkpoint" "" "$CK_STATUS"
+done
+
 echo "== earlier fixes (70eeaac), confirmed before resolving their threads"
 reset_mock; export GITHUB_EVENT_NAME=issue_comment NUMBER=4 IS_PR=false COMMENT_BODY='Use the REST API' SOURCE_COMMENT=issue_comment:5 DEFAULT_BRANCH=main
 fx repos/o/r/issues/4 '{"labels":[{"name":"claude:awaiting-clarification"}]}'

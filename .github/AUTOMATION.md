@@ -87,7 +87,8 @@ the later one. If no reset time was reported, or it is already past, it retries 
 **What is preserved.**
 - Commits Claude made, plus a `WIP: checkpoint before Claude usage-limit pause` commit of any
   uncommitted changes. They are pushed to the task's `claude/` branch with `GITHUB_TOKEN`, which does
-  not trigger workflows.
+  not trigger workflows. The checkpoint keeps its own output outside the repository (in `RUNNER_TEMP`), so
+  the commit contains only Claude's work. A clean work tree produces no checkpoint commit.
 - The branch, the workflow and inputs to re-run, and the correction round. These are stored in a
   pipeline comment on the issue or PR (`<!-- claude-usage-state:v1 … -->`).
 - Review findings. They stay on the PR, and a resumed correction round reads them from the commit

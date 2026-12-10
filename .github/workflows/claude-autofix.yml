@@ -364,8 +364,10 @@ jobs:
         id: checkpoint
         if: always() && steps.classify.outputs.category == 'usage_limit'
         run: |
-          "$RUNNER_TEMP/claude-usage.sh" checkpoint "$HEAD_REF" | tee cp.txt
-          grep '^checkpoint_sha=' cp.txt >> "$GITHUB_OUTPUT" || true
+          # Output goes to RUNNER_TEMP: a file in the worktree would be swept into
+          # the checkpoint commit by its `git add -A`.
+          "$RUNNER_TEMP/claude-usage.sh" checkpoint "$HEAD_REF" | tee "$RUNNER_TEMP/checkpoint.txt"
+          grep '^checkpoint_sha=' "$RUNNER_TEMP/checkpoint.txt" >> "$GITHUB_OUTPUT" || true
 
       # Before the report step, so a review it requests does not see a stale
       # "resuming" label.
