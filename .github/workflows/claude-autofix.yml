@@ -3,7 +3,8 @@ name: Claude Autofix
 # Hands review findings on a pipeline PR (claude/* branch) back to Claude.
 #
 #   mode=review         findings from Claude Code Review / Codex on the PR's
-#                       current commit; at most MAX_ROUNDS rounds per PR
+#                       current commit; rounds continue while they make progress
+#                       (correction-progress.sh), with no fixed round limit
 #   mode=clarification  a human answered Claude's question
 #   mode=followup       a human @claude'd the issue of an already-open PR
 #
@@ -56,7 +57,6 @@ concurrency:
   cancel-in-progress: false
 
 env:
-  MAX_ROUNDS: 3
   AWAITING_LABEL: "claude:awaiting-clarification"
   NEEDS_HUMAN_LABEL: "claude:needs-human"
   PAUSED_LABEL: "claude:paused-usage-limit"
@@ -103,8 +103,18 @@ jobs:
       round: ${{ steps.check.outputs.round }}
       findings_sha: ${{ steps.check.outputs.findings_sha || steps.check.outputs.head_sha }}
       findings: ${{ steps.check.outputs.findings }}
+      progress: ${{ steps.check.outputs.progress }}
     steps:
-      - name: Check limits, duplicates and findings
+      - name: Load pipeline scripts (from this workflow's commit)
+        env:
+          GH_TOKEN: ${{ github.token }}
+          REPO: ${{ github.repository }}
+        run: |
+          gh api "repos/$REPO/contents/.github/scripts/correction-progress.sh?ref=$GITHUB_WORKFLOW_SHA" --jq .content \
+            | base64 -d > "$RUNNER_TEMP/correction-progress.sh"
+          chmod +x "$RUNNER_TEMP/correction-progress.sh"
+
+      - name: Check progress, duplicates and findings
         id: check
         env:
           GH_TOKEN: ${{ github.token }}
@@ -192,36 +202,53 @@ jobs:
             *",$PAUSED_LABEL,"*|*",$RESUMING_LABEL,"*) stop "Paused for a Claude usage limit; the scheduler resumes it." ;;
           esac
 
-          # Findings = top-level inline comments by the reviewers on the current commit.
+          # Findings = top-level inline comments the reviewers made on the current commit.
           findings=$(gh api --paginate "repos/$REPO/pulls/$PR_NUMBER/comments?per_page=100" \
-            --jq "[.[] | select(.commit_id == \"$head_sha\" and .in_reply_to_id == null and ((.user.login == \"github-actions[bot]\" and (.body | contains(\"$FINDING_MARKER\"))) or .user.login == \"$CODEX_BOT\"))] | length" \
+            --jq "[.[] | select((.original_commit_id // .commit_id) == \"$head_sha\" and .in_reply_to_id == null and ((.user.login == \"github-actions[bot]\" and (.body | contains(\"$FINDING_MARKER\"))) or .user.login == \"$CODEX_BOT\"))] | length" \
             | awk '{s+=$1} END {print s+0}')
           [ "$findings" -gt 0 ] || stop "No findings on $head_sha."
 
           # Markers are only trusted from github-actions[bot]. A round marker is
-          # posted when a round starts (it counts toward MAX_ROUNDS); a handled
-          # marker only when Claude finished it. Duplicates are judged on handled
-          # markers, so a round that failed can be retried by the next dispatch.
+          # posted when a round starts; a handled marker only when Claude finished
+          # it. Duplicates are judged on handled markers, so a round that failed
+          # can be retried by the next dispatch.
           bodies=$(gh api --paginate "repos/$REPO/issues/$PR_NUMBER/comments?per_page=100" \
             --jq '.[] | select(.user.login == "github-actions[bot]") | .body')
-          rounds=$(grep -o '<!-- claude-autofix-round [^>]*-->' <<<"$bodies" | grep -c . || true)
+          rounds=$(grep -o '<!-- claude-autofix-round [^>]*-->' <<<"$bodies" | grep -c . || true)  # numbering only
           handled=$(grep -o '<!-- claude-autofix-handled [^>]*-->' <<<"$bodies" | grep "sha=$head_sha " \
             | sed -E 's/.*findings=([0-9]+).*/\1/' | sort -n | tail -1 || true)
           if [ -n "$handled" ] && [ "$findings" -le "$handled" ]; then
             stop "Findings on $head_sha were already handled by Claude."
           fi
 
-          if [ "$rounds" -ge "$MAX_ROUNDS" ]; then
+          # No fixed round limit. Continue while the corrections make progress;
+          # stop on unchanged files, oscillation, findings that keep coming back,
+          # or rounds that resolve nothing (see correction-progress.sh).
+          input=$("$RUNNER_TEMP/correction-progress.sh" collect "$PR_NUMBER" "$head_sha")
+          verdict=$(printf '%s' "$input" | "$RUNNER_TEMP/correction-progress.sh" assess)
+          decision=$(jq -r .decision <<<"$verdict"); reason=$(jq -r .reason <<<"$verdict"); message=$(jq -r .message <<<"$verdict")
+          echo "Progress: $message ($reason)"
+          if [ "$decision" != "proceed" ]; then
+            [ "$reason" = "none" ] && stop "No findings on $head_sha."
+            {
+              echo "<!-- claude-autofix-stopped reason=$reason sha=$head_sha -->"
+              echo "**Automatic corrections stopped:** $message"
+              jq -r 'if (.repeated | length) > 0 then "\nFindings that came back after earlier corrections:\n" + ([.repeated[] | "- `\(.path)`: \(.title) (handed to Claude \(.attempts)×)"] | join("\n")) else empty end' <<<"$verdict"
+              echo
+              echo "To continue, fix it by hand, mention @claude with specific instructions, or remove the \`$NEEDS_HUMAN_LABEL\` label to give the automatic corrections a fresh start."
+            } > stopped.md
             gh label create "$NEEDS_HUMAN_LABEL" -R "$REPO" --color b60205 --description "Automatic corrections stopped; needs a human" --force
             gh pr edit "$PR_NUMBER" -R "$REPO" --add-label "$NEEDS_HUMAN_LABEL"
-            gh pr comment "$PR_NUMBER" -R "$REPO" --body "Automatic corrections stopped after $MAX_ROUNDS rounds. $findings review finding(s) on \`${head_sha:0:7}\` still need a human. Mention @claude to request specific changes."
-            stop "Round limit reached."
+            gh pr comment "$PR_NUMBER" -R "$REPO" --body-file stopped.md
+            stop "No progress: $reason."
           fi
 
           round=$((rounds + 1))
-          gh pr comment "$PR_NUMBER" -R "$REPO" --body "<!-- claude-autofix-round n=$round sha=$head_sha findings=$findings -->
-          Automatic correction round $round/$MAX_ROUNDS: handing $findings review finding(s) on \`${head_sha:0:7}\` to Claude."
+          state=$(jq -r .state <<<"$input")
+          gh pr comment "$PR_NUMBER" -R "$REPO" --body "<!-- claude-autofix-round n=$round sha=$head_sha findings=$findings state=$state -->
+          Automatic correction round $round: handing $findings review finding(s) on \`${head_sha:0:7}\` to Claude. $message"
           echo "round=$round" >> "$GITHUB_OUTPUT"
+          echo "progress=$(jq -c '{repeated}' <<<"$verdict")" >> "$GITHUB_OUTPUT"
           echo "findings=$findings" >> "$GITHUB_OUTPUT"
           echo "proceed=true" >> "$GITHUB_OUTPUT"
 
@@ -247,6 +274,7 @@ jobs:
       HEAD_SHA: ${{ needs.gate.outputs.head_sha }}
       FINDINGS_SHA: ${{ needs.gate.outputs.findings_sha }}
       FINDINGS: ${{ needs.gate.outputs.findings }}
+      PROGRESS: ${{ needs.gate.outputs.progress }}
       SOURCE_COMMENT: ${{ inputs.source_comment }}
       # The commit the reviews last saw: for a resumed run, the head before the
       # interrupted run (a checkpoint may sit on top); otherwise the current head.
@@ -284,6 +312,9 @@ jobs:
             fi
             gh api --paginate "repos/$REPO/pulls/$PR_NUMBER/comments?per_page=100" \
               --jq ".[] | select(.commit_id == \"$FINDINGS_SHA\" and .in_reply_to_id == null and ((.user.login == \"github-actions[bot]\" and (.body | contains(\"$FINDING_MARKER\"))) or .user.login == \"$CODEX_BOT\")) | \"\n### \(.user.login) on \(.path):\(.line // .original_line)\n\(.body)\""
+            # Findings that survived earlier corrections: ask for a different approach.
+            printf '%s' "${PROGRESS:-}" | jq -r 'select((.repeated // []) | length > 0)
+              | "\n## Findings that came back\n\nThese were handed to Claude in earlier rounds and are still reported, so the earlier fix did not resolve them. Do not repeat it: find the root cause, take a different approach, or explain in your summary why the finding is not actionable.\n" + ([.repeated[] | "- `\(.path)`: \(.title) (\(.attempts) earlier round(s))"] | join("\n"))' 2>/dev/null || true
             echo
             echo "## Codex review summaries"
             gh api --paginate "repos/$REPO/pulls/$PR_NUMBER/reviews?per_page=100" \
@@ -390,7 +421,7 @@ jobs:
           INPUTS=$(jq -cn --arg pr "$PR_NUMBER" --arg m "$MODE" --arg s "$SOURCE_NUMBER" --arg r "$ROUND" \
             --arg c "$SOURCE_COMMENT" --arg b "$BASE_SHA" \
             '{pr_number:$pr, mode:$m, source_number:$s, source_comment:$c, base_sha:$b, retry_round:(if $m == "review" then $r else "" end)}')
-          export TASK="Claude correction ($MODE${ROUND:+, round $ROUND/$MAX_ROUNDS}) on PR #$PR_NUMBER"
+          export TASK="Claude correction ($MODE${ROUND:+, round $ROUND}) on PR #$PR_NUMBER"
           "$RUNNER_TEMP/claude-usage.sh" finish
 
       - name: Report, ask for clarification, or request the next review
@@ -428,7 +459,7 @@ jobs:
           fi
 
           label="Claude correction"
-          [ "$ROUND" != "0" ] && label="Correction round $ROUND/$MAX_ROUNDS"
+          [ "$ROUND" != "0" ] && label="Correction round $ROUND"
           {
             # Only now are these findings handled; see the gate's duplicate check.
             if [ "$MODE" = "review" ] && [ -n "$FINDINGS" ]; then
@@ -441,8 +472,20 @@ jobs:
           } > report.md
           gh pr comment "$PR_NUMBER" -R "$REPO" --body-file report.md
 
+          # A finished review round that changed nothing makes no progress: the
+          # next review would report the same findings. Stop and ask a human
+          # (Claude may consider the findings not actionable; see its summary).
+          if [ "$MODE" = "review" ] && [ "$OUTCOME" = "success" ] && [ "$after" = "$BASE_SHA" ]; then
+            gh label create "$NEEDS_HUMAN_LABEL" -R "$REPO" --color b60205 --description "Automatic corrections stopped; needs a human" --force
+            gh pr edit "$PR_NUMBER" -R "$REPO" --add-label "$NEEDS_HUMAN_LABEL"
+            gh pr comment "$PR_NUMBER" -R "$REPO" --body "<!-- claude-autofix-stopped reason=no_change sha=$after -->
+          **Automatic corrections stopped:** round $ROUND made no changes for the $FINDINGS finding(s). Check Claude's summary above, then fix it by hand, mention @claude with instructions, or remove the \`$NEEDS_HUMAN_LABEL\` label to retry."
+            exit 0
+          fi
+
           # Claude's push does not start workflows, so ask for reviews explicitly.
-          # The round limit in the gate ends the cycle.
+          # The cycle ends when reviewers report no findings or the gate sees no
+          # progress (correction-progress.sh).
           # Compared with BASE_SHA, so work saved by a usage-limit checkpoint is
           # reviewed even if the resumed run adds no further commit.
           if [ "$after" != "$BASE_SHA" ]; then

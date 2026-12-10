@@ -166,7 +166,7 @@ state_of() { jq -r '[.[] | .body | select(startswith("<!-- claude-usage-state:v1
 has_label() { grep -qx "$1 $2" "$MOCK/labels" && echo yes || echo no; }
 
 LIMIT=$(classify "[$(rl rejected five_hour $FUT),$(rl rejected seven_day_opus $FUT2),$err_result]")
-export ANCHOR=12 KIND=autofix WORKFLOW=claude-autofix.yml BRANCH=claude/issue-3-x TASK="correction round 2/3 on PR #12" \
+export ANCHOR=12 KIND=autofix WORKFLOW=claude-autofix.yml BRANCH=claude/issue-3-x TASK="correction round 2 on PR #12" \
   INPUTS='{"pr_number":"12","mode":"review","source_number":"","retry_round":"2"}' CHECKPOINT_SHA=abcdef1234 USAGE_RETRY=false
 CLASSIFICATION=$LIMIT "$SCRIPT" finish >/dev/null
 st=$(state_of 12)

@@ -8,7 +8,8 @@
             ├─ claude-code-review.yml (dispatched) → inline findings → claude-autofix.yml
             └─ "@codex review" comment → Codex review → claude-autofix.yml
                  └─ claude-autofix.yml: Claude fixes findings, pushes, requests new reviews
-                      (at most 3 rounds per PR, then labels claude:needs-human)
+                      (no fixed round limit: continues while the corrections make
+                       progress; otherwise labels claude:needs-human)
 ```
 
 Nothing in the pipeline merges or deploys. A person reviews and merges every PR.
@@ -25,6 +26,7 @@ Nothing in the pipeline merges or deploys. A person reviews and merges every PR.
 | `scripts/claude-usage.sh` | Usage-limit detection, checkpoint, pause/resume state, scheduler. |
 | `scripts/request-codex-review.sh` | Posts `@codex review` with `CODEX_REVIEW_TOKEN`. It is the only code that sees that token. |
 | `scripts/open-pipeline-pr.sh` | Opens the issue's PR and starts its Claude review, recovering from ambiguous GitHub errors. |
+| `scripts/correction-progress.sh` | Decides whether another correction round can make progress (replaces the round limit). |
 | `scripts/validate-pipeline.sh` | Validation (syntax, references, policy) plus `test-claude-usage.sh`. |
 
 All Claude runs use the existing `CLAUDE_CODE_OAUTH_TOKEN` secret (your Claude subscription).
@@ -35,14 +37,14 @@ All Claude runs use the existing `CLAUDE_CODE_OAUTH_TOKEN` secret (your Claude s
   The action also checks write access. Review and autofix runs allow one bot, `github-actions[bot]`,
   which is how this repository's own workflows dispatch them.
 - **No loops:** the PR is opened and commented on with `GITHUB_TOKEN`, whose events do not start workflows.
-  Claude's pushes do not trigger reviews (bot sender). Each next step is dispatched explicitly, and the
-  autofix gate allows at most 3 review-driven rounds per PR, counted from markers that only
-  `github-actions[bot]` can write.
+  Claude's pushes do not trigger reviews (bot sender). Each next step is dispatched explicitly. The
+  autofix gate has no fixed round limit. It stops the cycle when the corrections stop making progress
+  (see *Correction rounds*), judged from markers that only `github-actions[bot]` can write.
 - **No duplicates:** one PR per issue (checked before opening; later `@claude` requests on the issue go to
-  the open PR). One correction runs at a time per PR. Each round posts a marker when it starts, which
-  counts toward the 3-round limit, and a *handled* marker when Claude finishes it. Findings already
-  handled for a commit are not handed over again. A round that failed is retried by the next review
-  dispatch, but it still counts as one of the 3 rounds.
+  the open PR). One correction runs at a time per PR. Each round posts a marker when it starts and a
+  *handled* marker when Claude finishes it. Findings already handled for a commit are not handed over
+  again. A round that failed is retried by the next review dispatch, and a failed round is not counted
+  as an attempt.
 - **Follow-ups keep the request:** a follow-up records the exact comment that asked for it (issue
   comment, inline review comment or review). Claude gets its text, file and line, also after a
   usage-limit pause. Only comments from people with write access are used.
@@ -86,6 +88,37 @@ stopped there: neither reviewer was requested and the issue got a misleading com
   runs are named `Claude Code Review of PR #N`, so one GitHub accepted is never sent twice, and
   `claude-code-review.yml` cancels an older run for the same PR anyway.
 - **Only when no PR exists** does the step fail, with one accurate comment on the issue.
+## Correction rounds
+
+There is **no fixed round limit**. A PR gets as many correction rounds as it needs, while reviewers
+report actionable findings and the corrections make progress. A high round count alone never stops it.
+Before each round, the gate (`correction-progress.sh`) looks at the rounds since the last stop. Each
+round marker records the reviewed commit and a fingerprint of the PR's files (`state=`). The findings
+of a round are the reviewer comments made on that commit. Findings are matched across rounds by file
+and wording (word-set similarity: half of all words, or 60% of the shorter finding's words), not by
+line, so a reworded finding still counts as the same one.
+
+| Stops when | Reason |
+|---|---|
+| The last correction did not change the PR's files, but findings remain | `unchanged` |
+| The PR's files are back to the exact state of an earlier round | `oscillation` |
+| Every current finding was already handed to Claude twice (`REPEAT_LIMIT`) and keeps coming back | `repeated` |
+| Two rounds in a row (`STALL_LIMIT`) resolved none of the findings | `no_progress` |
+| A finished round made no commit at all (checked right after the round) | `no_change` |
+
+- **A stop** labels the PR `claude:needs-human` and posts the reason with a
+  `<!-- claude-autofix-stopped … -->` marker, listing the findings that came back.
+- **To continue:** fix it by hand, mention `@claude` with instructions, or remove the label. History
+  starts again after the stop marker, so the automatic corrections get a fresh start. Round numbers
+  keep counting.
+- **Changing approach:** a finding that came back once gets one more try. Claude is told which
+  findings came back and asked to find the root cause, take a different approach, or explain why the
+  finding is not actionable.
+- **Unchanged:**
+  - Duplicate dispatches are stopped by the handled markers.
+  - A failed round is retried and not counted as an attempt.
+  - Usage-limit retries finish their round without a new progress check.
+  - Clarifications and follow-ups always run.
 
 ## Codex review requests
 
@@ -108,8 +141,8 @@ progress), the pipeline asks for a new review by commenting `@codex review`.
 - **No loops.** Unlike `GITHUB_TOKEN` comments, a comment made with a personal token starts workflows.
   Each request carries `<!-- claude-pipeline:codex-request sha=… -->`, and `claude.yml` ignores
   comments with that marker, so a request can never start a Claude run, even on an item waiting for
-  clarification. Codex reviews still feed back only through the gated correction workflow, which has
-  its 3-round limit.
+  clarification. Codex reviews still feed back only through the gated correction workflow, which
+  stops when the corrections make no progress.
 - **Missing or invalid token.** The request step reports it clearly, with an error annotation, a
   job-summary entry and one PR comment per problem (missing, rejected, or without permission). It
   then stops without failing the pipeline (`continue-on-error`): Claude Code Review, corrections,
@@ -161,7 +194,7 @@ round finishes the same round. An interrupted review runs again.
 | --- | --- |
 | `@claude` implementation of an issue (or a clarification resume) | `claude.yml` dispatch on the same branch. If a PR exists by then, it goes to that PR. |
 | `@claude` on a pipeline PR | `claude-autofix.yml`, `mode=followup` |
-| Correction round | `claude-autofix.yml` with `retry_round`. **Not counted again** toward the 3-round limit. |
+| Correction round | `claude-autofix.yml` with `retry_round`. It finishes the same round: no new round is started or counted. |
 | Claude Code Review | `claude-code-review.yml` |
 | `@claude` on a person's own (non-`claude/`) PR | Not resumable: the comment states when the allowance returns, so you can mention @claude again |
 
@@ -207,6 +240,9 @@ scheduler sends, values cut short by an unquoted ` #`, and the policy rules. It 
 - `test-pr-create.sh`: PR creation with the run-48600637243 error, API lag, transient and
   permanent errors, existing PRs and review dispatch. It checks that only one PR and one review run
   ever exist.
+- `test-correction-progress.sh`: the progress decision. It covers no count limit (26th round),
+  reworded and Codex-formatted repeats, stalls, oscillation, unchanged files, failed rounds and
+  matching precision. `test-workflow-steps.sh` runs the real gate and report steps for the same cases.
 - `test-codex-request.sh`: the Codex request with a valid, missing, rejected or under-privileged
   token. It covers duplicates, and checks that the secret never appears in output, summaries or
   comments.

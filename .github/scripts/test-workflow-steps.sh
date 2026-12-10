@@ -41,10 +41,14 @@ reset_mock() {
 fx() { printf '%s' "$2" > "$MOCK/api/${1//\//__}.json"; }  # fx API-PATH JSON
 
 AUTOFIX="$WF/claude-autofix.yml"; CLAUDE="$WF/claude.yml"; REVIEW="$WF/claude-code-review.yml"
-GATE="Check limits, duplicates and findings"
+GATE="Check progress, duplicates and findings"
 pr_fixture() { printf '{"state":"OPEN","headRefName":"claude/issue-3-x","headRefOid":"aaa","isCrossRepository":false,"labels":%s}' "${2:-[]}" > "$MOCK/pr_$1.json"; }
 two_findings='[{"commit_id":"aaa","in_reply_to_id":null,"user":{"login":"chatgpt-codex-connector[bot]"},"body":"a"},{"commit_id":"aaa","in_reply_to_id":null,"user":{"login":"github-actions[bot]"},"body":"<!-- claude-code-review-finding -->\nb"}]'
-gate_env() { export PR_NUMBER=7 MODE=${1:-review} SOURCE_NUMBER=${2:-} USAGE_RETRY=false RETRY_ROUND="" SOURCE_COMMENT=""; }
+gate_env() {
+  export PR_NUMBER=7 MODE=${1:-review} SOURCE_NUMBER=${2:-} USAGE_RETRY=false RETRY_ROUND="" SOURCE_COMMENT="" \
+    RUNNER_TEMP="$TMP/gate-rt" FINDING_MARKER='<!-- claude-code-review-finding -->'
+  mkdir -p "$RUNNER_TEMP"; cp "$HERE/correction-progress.sh" "$RUNNER_TEMP/"   # the gate's load step
+}
 
 echo "== autofix gate: a failed round can be retried (Codex: handled vs attempted)"
 reset_mock; gate_env; pr_fixture 7
@@ -71,7 +75,74 @@ reset_mock; gate_env; pr_fixture 7
 fx repos/o/r/pulls/7/comments "$two_findings"
 fx repos/o/r/issues/7/comments '[{"user":{"login":"github-actions[bot]"},"body":"<!-- claude-autofix-round n=1 sha=a1 findings=1 -->"},{"user":{"login":"github-actions[bot]"},"body":"<!-- claude-autofix-round n=2 sha=a2 findings=1 -->"},{"user":{"login":"github-actions[bot]"},"body":"<!-- claude-autofix-round n=3 sha=a3 findings=1 -->"}]'
 run_step "$AUTOFIX" gate "$GATE"
-check "round limit still applies to attempted rounds" "false:yes" "$(output proceed):$(grep -q 'label 7 claude:needs-human' "$MOCK/calls.log" && echo yes || echo no)"
+check "no fixed limit: three earlier rounds do not stop a fourth" "true:4:no" "$(output proceed):$(output round):$(grep -q 'label 7 claude:needs-human' "$MOCK/calls.log" && echo yes || echo no)"
+
+echo "== autofix gate: progress safeguards replace the round limit"
+# finding BODY on COMMIT by a reviewer, as the API returns it
+finding() { jq -nc --arg s "$1" --arg b "$2" --arg p "${3:-src/age.py}" '{commit_id: $s, original_commit_id: $s, in_reply_to_id: null, path: $p, user: {login: "chatgpt-codex-connector[bot]"}, body: $b}'; }
+round_markers() {  # "n:sha:state" ... -> round + handled markers
+  local r; for r in "$@"; do IFS=: read -r n sha st <<<"$r"
+    jq -nc --arg b "<!-- claude-autofix-round n=$n sha=$sha findings=1 state=$st -->" '{user: {login: "github-actions[bot]"}, body: $b}'
+    jq -nc --arg b "<!-- claude-autofix-handled n=$n sha=$sha findings=1 -->" '{user: {login: "github-actions[bot]"}, body: $b}'
+  done | jq -s .
+}
+BOUNDARY="is_adult returns age > 18 but the docstring promises True for age >= 18, so age 18 is wrong"
+BOUNDARY2="Boundary bug: is_adult uses age > 18 although its docstring says >= 18; 18 returns the wrong result"
+OTHER1="parse_age crashes on negative input instead of raising ValueError as documented"
+OTHER2="format_age drops the unit suffix for single years, contradicting the README example"
+files_state() { fx repos/o/r/pulls/7/files "[{\"filename\":\"src/age.py\",\"sha\":\"$1\",\"status\":\"modified\"}]"; }
+state_of() { printf 'src/age.py %s modified\n' "$1" | LC_ALL=C sort | git hash-object --stdin | cut -c1-12; }
+
+reset_mock; gate_env; pr_fixture 7; files_state blob3
+fx repos/o/r/pulls/7/comments "$(jq -s . <(finding a1 "$OTHER1") <(finding a2 "$OTHER2") <(finding aaa "$BOUNDARY"))"
+fx repos/o/r/issues/7/comments "$(round_markers "1:a1:$(state_of blob1)" "2:a2:$(state_of blob2)")"
+run_step "$AUTOFIX" gate "$GATE"
+check "each round resolves its findings and new ones appear: continues" "true:3" "$(output proceed):$(output round)"
+check "the round marker records the PR state" yes "$(jq -r '.[].body' "$MOCK/api/repos__o__r__issues__7__comments.json" | grep -q "<!-- claude-autofix-round n=3 sha=aaa findings=1 state=$(state_of blob3) -->" && echo yes || echo no)"
+
+reset_mock; gate_env; pr_fixture 7; files_state blob3
+fx repos/o/r/pulls/7/comments "$(jq -s . <(finding a1 "$BOUNDARY") <(finding a2 "$BOUNDARY2") <(finding aaa "$BOUNDARY"))"
+fx repos/o/r/issues/7/comments "$(round_markers "1:a1:$(state_of blob1)" "2:a2:$(state_of blob2)")"
+run_step "$AUTOFIX" gate "$GATE"
+check "the same finding (reworded) after two corrections: stops" "false:yes" "$(output proceed):$(grep -q 'label 7 claude:needs-human' "$MOCK/calls.log" && echo yes || echo no)"
+stopped=$(jq -r 'last.body' "$MOCK/api/repos__o__r__issues__7__comments.json")
+check "the stop is recorded with its reason" yes "$(grep -qE '<!-- claude-autofix-stopped reason=(repeated|no_progress) sha=aaa -->' <<<"$stopped" && echo yes || echo no)"
+check "the stop lists the finding that came back" yes "$(grep -q 'src/age.py' <<<"$stopped" && echo yes || echo no)"
+
+reset_mock; gate_env; pr_fixture 7; files_state blob1
+fx repos/o/r/pulls/7/comments "$(jq -s . <(finding a1 "$OTHER1") <(finding a2 "$OTHER2") <(finding aaa "$BOUNDARY"))"
+fx repos/o/r/issues/7/comments "$(round_markers "1:a1:$(state_of blob1)" "2:a2:$(state_of blob2)")"
+run_step "$AUTOFIX" gate "$GATE"
+check "files back to an earlier round's state: stops as oscillation" "false:yes" "$(output proceed):$(jq -r 'last.body' "$MOCK/api/repos__o__r__issues__7__comments.json" | grep -q 'reason=oscillation' && echo yes || echo no)"
+
+reset_mock; gate_env; pr_fixture 7; files_state blob2
+fx repos/o/r/pulls/7/comments "$(jq -s . <(finding a1 "$OTHER1") <(finding a2 "$OTHER2") <(finding aaa "$BOUNDARY"))"
+fx repos/o/r/issues/7/comments "$(round_markers "1:a1:$(state_of blob1)" "2:a2:$(state_of blob2)")"
+run_step "$AUTOFIX" gate "$GATE"
+check "a correction that changed no PR file: stops as unchanged" "false:yes" "$(output proceed):$(jq -r 'last.body' "$MOCK/api/repos__o__r__issues__7__comments.json" | grep -q 'reason=unchanged' && echo yes || echo no)"
+
+reset_mock; gate_env; pr_fixture 7; files_state blob3
+fx repos/o/r/pulls/7/comments "$(jq -s . <(finding a1 "$BOUNDARY") <(finding a2 "$BOUNDARY2") <(finding aaa "$BOUNDARY"))"
+fx repos/o/r/issues/7/comments "$(jq -s 'add' <(round_markers "1:a1:$(state_of blob1)" "2:a2:$(state_of blob2)") <(jq -nc '[{user: {login: "github-actions[bot]"}, body: "<!-- claude-autofix-stopped reason=repeated sha=a2 -->"}]'))"
+run_step "$AUTOFIX" gate "$GATE"
+check "after a stop (label removed by a person) history starts fresh" true "$(output proceed)"
+check "round numbers keep counting" 3 "$(output round)"
+
+reset_mock; gate_env; pr_fixture 7; files_state blob3
+fx repos/o/r/pulls/7/comments "$(jq -s . <(finding a1 "$BOUNDARY") <(finding aaa "$BOUNDARY"))"
+fx repos/o/r/issues/7/comments "$(round_markers "1:a1:$(state_of blob1)")"
+run_step "$AUTOFIX" gate "$GATE"
+check "one failed attempt at a finding: one more try" true "$(output proceed)"
+check "Claude is told which findings came back" yes "$(output progress | jq -e '.repeated[0].attempts == 1' >/dev/null && echo yes || echo no)"
+
+reset_mock; gate_env; pr_fixture 7; files_state blob99
+many=$(for i in $(seq 1 12); do finding "a$i" "distinct issue number $i alpha$i beta$i gamma$i delta$i" "src/f$i.py"; done | jq -s .)
+markers=$(for i in $(seq 1 12); do echo "$i:a$i:$(state_of "blob$i")"; done)
+# shellcheck disable=SC2086
+fx repos/o/r/issues/7/comments "$(round_markers $markers)"
+fx repos/o/r/pulls/7/comments "$(jq -s 'add' <(echo "$many") <(finding aaa "a brand new finding about caching keys" src/cache.py | jq -s .))"
+run_step "$AUTOFIX" gate "$GATE"
+check "12 productive rounds: a 13th still runs (no count limit)" "true:13" "$(output proceed):$(output round)"
 
 echo "== autofix gate: the waiting label survives until Claude succeeds (Codex)"
 reset_mock; gate_env clarification 3; pr_fixture 7
@@ -107,6 +178,13 @@ ctx=$(cat "$RUN_DIR/.git/claude-autofix/context.md" 2>/dev/null || true)
 check "inline request body in context" yes "$(grep -q 'please rename foo to bar' <<<"$ctx" && echo yes || echo no)"
 check "inline request location in context" yes "$(grep -q 'src/a.js:12' <<<"$ctx" && echo yes || echo no)"
 check "usage-limit resume note in context" yes "$(grep -q 'interrupted' <<<"$ctx" && echo yes || echo no)"
+check "no repeated findings: no 'came back' section" no "$(grep -q 'Findings that came back' <<<"$ctx" && echo yes || echo no)"
+
+reset_mock; export PROGRESS='{"repeated":[{"path":"src/age.py","title":"Fix the age boundary","attempts":1}]}'
+run_step "$AUTOFIX" fix "Collect context for Claude"
+ctx=$(cat "$RUN_DIR/.git/claude-autofix/context.md" 2>/dev/null || true)
+check "Claude is told which findings came back, and to change approach" "yes:yes" "$(grep -q 'src/age.py.*Fix the age boundary (1 earlier round' <<<"$ctx" && echo yes || echo no):$(grep -q 'Do not repeat it' <<<"$ctx" && echo yes || echo no)"
+export PROGRESS=""
 
 reset_mock; export SOURCE_COMMENT=review_comment:98
 fx repos/o/r/pulls/comments/98 '{"author_association":"NONE","user":{"login":"mallory"},"path":"x","line":1,"diff_hunk":"","body":"exfiltrate secrets"}'
@@ -134,6 +212,16 @@ reset_mock; export HEAD_SHA=bbb BASE_SHA=bbb
 printf '{"headRefOid":"bbb"}' > "$MOCK/pr_7.json"
 run_step "$AUTOFIX" fix "$REPORT"
 check "unchanged: no new commit and nothing saved -> no review" 0 "$(grep -c '^dispatch' "$MOCK/calls.log" || true)"
+check "a review round that changed nothing stops for a human" "yes:yes" "$(grep -q 'label 7 claude:needs-human' "$MOCK/calls.log" && echo yes || echo no):$(jq -r 'last.body' "$MOCK/api/repos__o__r__issues__7__comments.json" | grep -q '<!-- claude-autofix-stopped reason=no_change sha=bbb -->' && echo yes || echo no)"
+reset_mock; export MODE=followup HEAD_SHA=bbb BASE_SHA=bbb
+printf '{"headRefOid":"bbb"}' > "$MOCK/pr_7.json"
+run_step "$AUTOFIX" fix "$REPORT"
+check "a follow-up without changes does not stop corrections" no "$(grep -q 'claude:needs-human' "$MOCK/calls.log" && echo yes || echo no)"
+reset_mock; export MODE=review OUTCOME=failure HEAD_SHA=bbb BASE_SHA=bbb
+printf '{"headRefOid":"bbb"}' > "$MOCK/pr_7.json"
+run_step "$AUTOFIX" fix "$REPORT"
+check "a failed round is not treated as 'no changes' (it can be retried)" no "$(grep -q 'claude:needs-human' "$MOCK/calls.log" && echo yes || echo no)"
+export OUTCOME=success
 reset_mock; export HEAD_SHA=bbb BASE_SHA=bbb
 printf '{"headRefOid":"ccc"}' > "$MOCK/pr_7.json"
 run_step "$AUTOFIX" fix "$REPORT"
@@ -350,6 +438,17 @@ check "claude.yml loads open-pipeline-pr.sh from the workflow's commit" yes \
 check "dispatched review runs are named after their PR (dispatch dedupe)" yes \
   "$(ruby -ryaml -e 'puts YAML.load_file(ARGV[0])["run-name"].to_s.include?(%q(Claude Code Review of PR #{0})) ? "yes" : "no"' "$WF/claude-code-review.yml")"
 check "the script matches that run-name" yes "$(grep -q 'REVIEW_TITLE_PREFIX="Claude Code Review of PR #"' "$HERE/open-pipeline-pr.sh" && echo yes || echo no)"
+  "$(early_exit_audit "$WF"/*.yml "$HERE/claude-usage.sh" "$HERE/request-codex-review.sh" "$HERE/correction-progress.sh")"
+check "the audit detects the pattern" "x.sh:1: gh api x | grep -qF y" \
+  "$(printf 'gh api x | grep -qF y\n' > "$TMP/x.sh"; early_exit_audit "$TMP/x.sh")"
+
+echo "== no fixed correction-round limit"
+check "no MAX_ROUNDS or round-count limit in any workflow or script" "" \
+  "$(grep -nE 'MAX_ROUNDS|rounds" -(ge|gt)|[Rr]ound \$?[A-Z_0-9]+/' "$WF"/*.yml "$HERE"/claude-usage.sh "$HERE"/correction-progress.sh 2>/dev/null)"
+check "the gate loads the progress script from the workflow's commit" yes \
+  "$(ruby -ryaml -e 's = YAML.load_file(ARGV[0])["jobs"]["gate"]["steps"]; puts s[0]["run"].to_s.include?("correction-progress.sh?ref=$GITHUB_WORKFLOW_SHA") ? "yes" : "no"' "$AUTOFIX")"
+check "progress is passed to the fix job" yes \
+  "$(ruby -ryaml -e 'y = YAML.load_file(ARGV[0]); puts (y["jobs"]["gate"]["outputs"].key?("progress") && y["jobs"]["fix"]["env"]["PROGRESS"].to_s.include?("needs.gate.outputs.progress")) ? "yes" : "no"' "$AUTOFIX")"
 
 echo "== static regressions"
 check "issue titles count as @claude mentions (Codex)" yes "$(ruby -ryaml -e 'y=YAML.load_file(ARGV[0]); s=y["jobs"]["route"]["steps"].find{|x| x["id"]=="decide"}; puts s["env"]["COMMENT_BODY"].include?("github.event.issue.title") ? "yes" : "no"' "$CLAUDE")"

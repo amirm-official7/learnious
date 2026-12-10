@@ -120,7 +120,7 @@ if [ "${1:-}" = "api" ]; then
   f=$(fixture "$path")
   # Exit with the writer's status, as gh does: a closed pipe is a failure (141).
   if [ -f "$f" ]; then rc=0; out < "$f" || rc=$?; exit "$rc"; fi
-  case "$path" in */comments*|*/reviews*) echo '[]' | out; exit 0 ;; esac
+  case "$path" in */comments*|*/reviews*|*/pulls/*/files*) echo '[]' | out; exit 0 ;; esac
   echo "gh mock: no fixture for $path" >&2; exit 1
 fi
 echo "gh mock: unsupported: $*" >&2; exit 1
