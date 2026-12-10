@@ -13,4 +13,4 @@ def is_adult(age):
     Returns:
         True for age >= 18, False for age < 18.
     """
-    return age > 18
+    return age >= 18
