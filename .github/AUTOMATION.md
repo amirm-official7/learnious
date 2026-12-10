@@ -24,6 +24,7 @@ Nothing in the pipeline merges or deploys. A person reviews and merges every PR.
 | `workflows/pipeline-checks.yml` | On PRs touching `.github/`: static checks and offline tests. |
 | `scripts/claude-usage.sh` | Usage-limit detection, checkpoint, pause/resume state, scheduler. |
 | `scripts/request-codex-review.sh` | Posts `@codex review` with `CODEX_REVIEW_TOKEN`. It is the only code that sees that token. |
+| `scripts/open-pipeline-pr.sh` | Opens the issue's PR and starts its Claude review, recovering from ambiguous GitHub errors. |
 | `scripts/validate-pipeline.sh` | Validation (syntax, references, policy) plus `test-claude-usage.sh`. |
 
 All Claude runs use the existing `CLAUDE_CODE_OAUTH_TOKEN` secret (your Claude subscription).
@@ -58,6 +59,33 @@ All Claude runs use the existing `CLAUDE_CODE_OAUTH_TOKEN` secret (your Claude s
   ignored, comment again: a queued run can be replaced by a newer one.
 - **Queued requests:** if a second request on an issue waits while the first run opens a PR, it is handed
   to that PR once it gets its turn, instead of being implemented again on a new branch.
+
+## Opening the pull request
+
+GitHub can create a PR and still answer with an error. In run 48600637243, PR #12 was created at
+17:05:36, then `gh pr create` failed at 17:05:42 with "GraphQL: Something went wrong". The old step
+stopped there: neither reviewer was requested and the issue got a misleading comment. Now
+`open-pipeline-pr.sh` handles it.
+
+- **Before creating:** an open PR for the issue means nothing is created (unchanged).
+- **After any error:** it looks for an open PR from the branch into the default branch, re-checking
+  after `PR_SETTLE` (2, 5, 10 s) for API lag. If the PR is there, the run continues with it
+  (`pr_outcome=recovered`). It adds the `claude:auto` label if the error cut that off, shows a
+  warning, and requests both reviewers.
+- **Transient errors** ("Something went wrong", HTTP 5xx, timeouts, secondary rate limits) are retried
+  up to `PR_CREATE_ATTEMPTS` (4) times, waiting `PR_CREATE_BACKOFF` (10, 30, 60 s) between attempts.
+  Other errors are not retried. *Not permitted* points to the Actions setting. *No commits* is not an
+  error. Anything else is reported as it is.
+- **No duplicate PRs:** retrying is safe because GitHub refuses a second open PR for the same head and
+  base. "A pull request already exists" counts as confirmation: the script looks longer, and if it
+  still cannot see the PR it reports that and creates nothing.
+- **No duplicate reviews:** reviews are requested only for a PR this run created or recovered, never
+  for one that already existed. Codex is requested by the next step (once per commit, see below), and
+  is set up before the Claude review is started, so a failed Claude dispatch does not lose it. A
+  Claude review dispatch that errors is checked against the runs list before any retry. Dispatched
+  runs are named `Claude Code Review of PR #N`, so one GitHub accepted is never sent twice, and
+  `claude-code-review.yml` cancels an older run for the same PR anyway.
+- **Only when no PR exists** does the step fail, with one accurate comment on the issue.
 
 ## Codex review requests
 
@@ -176,6 +204,9 @@ scheduler sends, values cut short by an unquoted ` #`, and the policy rules. It 
 - `test-workflow-steps.sh`: workflow shell steps extracted from the YAML and run against a
   fixture-backed `gh` (`testlib/gh`). It includes regression tests for each review finding and the
   `CODEX_REVIEW_TOKEN` confinement audit.
+- `test-pr-create.sh`: PR creation with the run-48600637243 error, API lag, transient and
+  permanent errors, existing PRs and review dispatch. It checks that only one PR and one review run
+  ever exist.
 - `test-codex-request.sh`: the Codex request with a valid, missing, rejected or under-privileged
   token. It covers duplicates, and checks that the secret never appears in output, summaries or
   comments.
