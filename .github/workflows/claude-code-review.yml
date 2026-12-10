@@ -1,34 +1,57 @@
 name: Claude Code Review
 
+# Reviews pull requests and, for pipeline PRs (claude/* branches), hands the
+# findings to claude-autofix.yml. Pipeline PRs are opened and updated with
+# tokens that GitHub does not let trigger workflows, so they are reviewed via
+# workflow_dispatch from claude.yml / claude-autofix.yml instead.
+
 on:
   pull_request:
     types: [opened, synchronize, ready_for_review, reopened]
-    # Optional: Only run on specific file changes
-    # paths:
-    #   - "src/**/*.ts"
-    #   - "src/**/*.tsx"
-    #   - "src/**/*.js"
-    #   - "src/**/*.jsx"
+  workflow_dispatch:
+    inputs:
+      pr_number:
+        description: "Pull request number to review"
+        required: true
+        type: string
 
 jobs:
   claude-review:
-    # Optional: Filter by PR author
-    # if: |
-    #   github.event.pull_request.user.login == 'external-contributor' ||
-    #   github.event.pull_request.user.login == 'new-developer' ||
-    #   github.event.pull_request.author_association == 'FIRST_TIME_CONTRIBUTOR'
-
+    # Human-authored activity on same-repo PRs, or an explicit dispatch
+    # (dispatching requires write access).
+    if: |
+      github.event_name == 'workflow_dispatch' || (
+        github.event.sender.type == 'User' &&
+        github.event.pull_request.draft == false &&
+        github.event.pull_request.head.repo.full_name == github.repository)
     runs-on: ubuntu-latest
+    concurrency:
+      group: claude-review-${{ inputs.pr_number || github.event.pull_request.number }}
+      cancel-in-progress: true
     permissions:
       contents: read
       pull-requests: read
       issues: read
       id-token: write
-
+    outputs:
+      pr_number: ${{ steps.pr.outputs.number }}
     steps:
-      - name: Checkout repository
+      - name: Resolve pull request
+        id: pr
+        env:
+          GH_TOKEN: ${{ github.token }}
+          PR_NUMBER: ${{ inputs.pr_number || github.event.pull_request.number }}
+        run: |
+          set -euo pipefail
+          [[ "$PR_NUMBER" =~ ^[0-9]+$ ]] || { echo "Invalid PR number"; exit 1; }
+          state=$(gh pr view "$PR_NUMBER" -R "$GITHUB_REPOSITORY" --json state --jq .state)
+          [ "$state" = "OPEN" ] || { echo "PR #$PR_NUMBER is $state"; exit 1; }
+          echo "number=$PR_NUMBER" >> "$GITHUB_OUTPUT"
+
+      - name: Checkout pull request
         uses: actions/checkout@v4
         with:
+          ref: refs/pull/${{ steps.pr.outputs.number }}/head
           fetch-depth: 1
 
       - name: Run Claude Code Review
@@ -36,10 +59,31 @@ jobs:
         uses: anthropics/claude-code-action@v1
         with:
           claude_code_oauth_token: ${{ secrets.CLAUDE_CODE_OAUTH_TOKEN }}
+          # Dispatched runs are started by this repository's own workflows,
+          # whose actor is github-actions[bot]. No other bot is allowed.
+          allowed_bots: "github-actions[bot]"
           plugin_marketplaces: 'https://github.com/anthropics/claude-code.git'
           plugins: 'code-review@claude-code-plugins'
-          prompt: '/code-review:code-review --comment ${{ github.repository }}/pull/${{ github.event.pull_request.number }}'
+          prompt: '/code-review:code-review --comment ${{ github.repository }}/pull/${{ steps.pr.outputs.number }}'
           claude_args: '--allowedTools "mcp__github_inline_comment__create_inline_comment"'
-          # See https://github.com/anthropics/claude-code-action/blob/main/docs/usage.md
-          # or https://code.claude.com/docs/en/cli-reference for available options
 
+  request-fixes:
+    needs: claude-review
+    runs-on: ubuntu-latest
+    permissions:
+      actions: write
+      pull-requests: read
+    steps:
+      - name: Hand findings to Claude (pipeline PRs only)
+        env:
+          GH_TOKEN: ${{ github.token }}
+          PR_NUMBER: ${{ needs.claude-review.outputs.pr_number }}
+          DEFAULT_BRANCH: ${{ github.event.repository.default_branch }}
+        run: |
+          set -euo pipefail
+          head=$(gh pr view "$PR_NUMBER" -R "$GITHUB_REPOSITORY" --json headRefName --jq .headRefName)
+          if [[ "$head" != claude/* ]]; then
+            echo "Not a pipeline PR; automatic corrections are only for claude/* branches."; exit 0
+          fi
+          gh workflow run claude-autofix.yml -R "$GITHUB_REPOSITORY" --ref "$DEFAULT_BRANCH" \
+            -f pr_number="$PR_NUMBER" -f mode=review

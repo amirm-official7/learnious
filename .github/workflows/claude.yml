@@ -1,5 +1,16 @@
 name: Claude Code
 
+# Entry point of the pipeline. Only people with write access (owner, member or
+# collaborator) can start it, by mentioning @claude or by answering a question
+# Claude asked (issues/PRs labeled "claude:awaiting-clarification").
+#
+#   @claude on an issue  -> Claude implements on a claude/issue-N-* branch
+#                        -> this workflow opens ONE pull request for it
+#                        -> Claude Code Review + Codex review run
+#                        -> claude-autofix.yml corrects findings (max 3 rounds)
+#
+# Nothing in the pipeline merges or deploys. See .github/AUTOMATION.md.
+
 on:
   issue_comment:
     types: [created]
@@ -10,21 +21,125 @@ on:
   pull_request_review:
     types: [submitted]
 
+env:
+  AWAITING_LABEL: "claude:awaiting-clarification"
+  AUTO_LABEL: "claude:auto"
+
 jobs:
-  claude:
+  route:
+    # Humans with write access only; bots (including Claude itself and
+    # github-actions) can never start this workflow, which prevents loops.
     if: |
-      (github.event_name == 'issue_comment' && contains(github.event.comment.body, '@claude')) ||
-      (github.event_name == 'pull_request_review_comment' && contains(github.event.comment.body, '@claude')) ||
-      (github.event_name == 'pull_request_review' && contains(github.event.review.body, '@claude')) ||
-      (github.event_name == 'issues' && (contains(github.event.issue.body, '@claude') || contains(github.event.issue.title, '@claude')))
+      github.event.sender.type == 'User' && (
+        (github.event_name == 'issue_comment' &&
+          contains(fromJSON('["OWNER","MEMBER","COLLABORATOR"]'), github.event.comment.author_association) &&
+          (contains(github.event.comment.body, '@claude') || contains(github.event.issue.labels.*.name, 'claude:awaiting-clarification'))) ||
+        (github.event_name == 'pull_request_review_comment' &&
+          contains(fromJSON('["OWNER","MEMBER","COLLABORATOR"]'), github.event.comment.author_association) &&
+          contains(github.event.comment.body, '@claude')) ||
+        (github.event_name == 'pull_request_review' &&
+          contains(fromJSON('["OWNER","MEMBER","COLLABORATOR"]'), github.event.review.author_association) &&
+          contains(github.event.review.body, '@claude')) ||
+        (github.event_name == 'issues' &&
+          contains(fromJSON('["OWNER","MEMBER","COLLABORATOR"]'), github.event.issue.author_association) &&
+          (contains(github.event.issue.body, '@claude') || contains(github.event.issue.title, '@claude')))
+      )
     runs-on: ubuntu-latest
     permissions:
       contents: read
-      pull-requests: read
       issues: read
-      id-token: write
-      actions: read # Required for Claude to read CI results on PRs
+      pull-requests: read
+      actions: write # dispatch claude-autofix.yml for follow-ups on an existing PR
+    outputs:
+      route: ${{ steps.decide.outputs.route }}
+      number: ${{ steps.decide.outputs.number }}
+      is_pr: ${{ steps.decide.outputs.is_pr }}
     steps:
+      - name: Decide how to handle this request
+        id: decide
+        env:
+          GH_TOKEN: ${{ github.token }}
+          REPO: ${{ github.repository }}
+          DEFAULT_BRANCH: ${{ github.event.repository.default_branch }}
+          NUMBER: ${{ github.event.issue.number || github.event.pull_request.number }}
+          IS_PR: ${{ github.event.pull_request != null || github.event.issue.pull_request != null }}
+          COMMENT_BODY: ${{ github.event.comment.body || github.event.review.body || github.event.issue.body }}
+        run: |
+          set -euo pipefail
+          echo "number=$NUMBER" >> "$GITHUB_OUTPUT"
+          echo "is_pr=$IS_PR" >> "$GITHUB_OUTPUT"
+
+          labels=$(gh api "repos/$REPO/issues/$NUMBER" --jq '[.labels[].name] | join(",")')
+          awaiting=false
+          case ",$labels," in *",$AWAITING_LABEL,"*) awaiting=true ;; esac
+          mentioned=false
+          case "$COMMENT_BODY" in *@claude*) mentioned=true ;; esac
+
+          route=run
+          target=""
+          mode=""
+          if [ "$IS_PR" = "true" ]; then
+            head=$(gh pr view "$NUMBER" -R "$REPO" --json headRefName --jq .headRefName)
+            # A plain reply (no @claude) to Claude's question on a pipeline PR
+            # resumes the correction run on that PR.
+            if [ "$awaiting" = "true" ] && [ "$mentioned" = "false" ] && [[ "$head" == claude/* ]]; then
+              route=relay; target=$NUMBER; mode=clarification
+            elif [ "$mentioned" = "false" ]; then
+              route=skip
+            fi
+          else
+            # Never open a second PR for an issue: if a pipeline PR is already
+            # open, hand the request to that PR instead of starting over.
+            existing=$(gh pr list -R "$REPO" --state open --limit 100 --json number,headRefName \
+              --jq "[.[] | select(.headRefName | startswith(\"claude/issue-$NUMBER-\"))][0].number // empty")
+            if [ -n "$existing" ]; then
+              route=relay; target=$existing
+              if [ "$awaiting" = "true" ]; then mode=clarification; else mode=followup; fi
+            elif [ "$awaiting" = "false" ] && [ "$mentioned" = "false" ]; then
+              route=skip
+            fi
+          fi
+
+          if [ "$route" = "relay" ]; then
+            echo "Handing request on #$NUMBER to open PR #$target ($mode)"
+            gh workflow run claude-autofix.yml -R "$REPO" --ref "$DEFAULT_BRANCH" \
+              -f pr_number="$target" -f mode="$mode" -f source_number="$NUMBER"
+          fi
+          echo "route=$route" >> "$GITHUB_OUTPUT"
+
+  claude:
+    needs: route
+    if: needs.route.outputs.route == 'run'
+    runs-on: ubuntu-latest
+    concurrency:
+      group: claude-${{ needs.route.outputs.number }}
+      cancel-in-progress: false
+    permissions:
+      contents: read
+      issues: write # labels, clarification questions
+      pull-requests: write # open the pipeline PR
+      id-token: write # Claude subscription auth (OIDC -> Claude GitHub App)
+      actions: write # read CI results; dispatch the review workflow
+    env:
+      GH_TOKEN: ${{ github.token }}
+      REPO: ${{ github.repository }}
+      NUMBER: ${{ needs.route.outputs.number }}
+      IS_PR: ${{ needs.route.outputs.is_pr }}
+      DEFAULT_BRANCH: ${{ github.event.repository.default_branch }}
+    steps:
+      - name: Prepare labels and record PR head
+        id: before
+        run: |
+          set -euo pipefail
+          gh label create "$AWAITING_LABEL" -R "$REPO" --color d876e3 --description "Claude asked a question; reply to continue" --force
+          gh label create "$AUTO_LABEL" -R "$REPO" --color 5319e7 --description "Opened by the Claude automation pipeline" --force
+          gh label create "claude:needs-human" -R "$REPO" --color b60205 --description "Automatic corrections stopped; needs a human" --force
+          # The person has answered (or started a new request): stop waiting.
+          gh issue edit "$NUMBER" -R "$REPO" --remove-label "$AWAITING_LABEL" >/dev/null 2>&1 || true
+          if [ "$IS_PR" = "true" ]; then
+            echo "head_sha=$(gh pr view "$NUMBER" -R "$REPO" --json headRefOid --jq .headRefOid)" >> "$GITHUB_OUTPUT"
+          fi
+
       - name: Checkout repository
         uses: actions/checkout@v4
         with:
@@ -35,16 +150,78 @@ jobs:
         uses: anthropics/claude-code-action@v1
         with:
           claude_code_oauth_token: ${{ secrets.CLAUDE_CODE_OAUTH_TOKEN }}
-
-          # This is an optional setting that allows Claude to read CI results on PRs
           additional_permissions: |
             actions: read
+          claude_args: |
+            --append-system-prompt "You are part of an automated pipeline. A workflow opens the pull request for your branch, so do not open one yourself. Never merge, deploy, publish releases, force-push, or push to the default branch. If the request is ambiguous and you cannot make a reasonable, reversible choice, do not guess and do not commit: set needs_clarification to true and write one concise question for the requester in question. Otherwise set needs_clarification to false and summarise what you did in summary."
+            --json-schema '{"type":"object","properties":{"needs_clarification":{"type":"boolean"},"question":{"type":"string"},"summary":{"type":"string"}},"required":["needs_clarification","question","summary"]}'
+            --disallowedTools "Bash(gh pr merge:*),Bash(gh release:*),Bash(gh workflow:*),Bash(git push --force:*),Bash(git push -f:*)"
 
-          # Optional: Give a custom prompt to Claude. If this is not specified, Claude will perform the instructions specified in the comment that tagged it.
-          # prompt: 'Update the pull request description to include a summary of changes.'
+      - name: Ask for clarification, or open the pull request
+        if: always() && steps.claude.outcome == 'success'
+        env:
+          RESULT: ${{ steps.claude.outputs.structured_output }}
+          BRANCH: ${{ steps.claude.outputs.branch_name }}
+          HEAD_BEFORE: ${{ steps.before.outputs.head_sha }}
+        run: |
+          set -euo pipefail
+          needs=$(printf '%s' "${RESULT:-}" | jq -r '.needs_clarification // false' 2>/dev/null || echo false)
+          if [ "$needs" = "true" ]; then
+            question=$(printf '%s' "$RESULT" | jq -r '.question')
+            printf '%s\n\n%s\n\n%s\n' "<!-- claude-clarification -->" "**Claude needs clarification before continuing:**" "$question" > body.md
+            printf '\n_Reply in a comment here (no @claude needed) and the work will continue._\n' >> body.md
+            gh issue comment "$NUMBER" -R "$REPO" --body-file body.md
+            gh issue edit "$NUMBER" -R "$REPO" --add-label "$AWAITING_LABEL"
+            exit 0
+          fi
 
-          # Optional: Add claude_args to customize behavior and configuration
-          # See https://github.com/anthropics/claude-code-action/blob/main/docs/usage.md
-          # or https://code.claude.com/docs/en/cli-reference for available options
-          # claude_args: '--allowed-tools Bash(gh pr *)'
+          if [ "$IS_PR" = "true" ]; then
+            # Follow-up pushed to an existing PR: Claude's push does not start
+            # workflows by design, so request the reviews explicitly.
+            after=$(gh pr view "$NUMBER" -R "$REPO" --json headRefOid --jq .headRefOid)
+            if [ -n "$HEAD_BEFORE" ] && [ "$after" != "$HEAD_BEFORE" ]; then
+              gh workflow run claude-code-review.yml -R "$REPO" --ref "$DEFAULT_BRANCH" -f pr_number="$NUMBER"
+              gh pr comment "$NUMBER" -R "$REPO" --body "@codex review"
+            fi
+            exit 0
+          fi
 
+          # Issue run: open exactly one PR, only for a claude/ branch with commits.
+          if [[ -z "$BRANCH" || "$BRANCH" != claude/* ]]; then
+            echo "No Claude branch was produced."; exit 0
+          fi
+          if ! gh api "repos/$REPO/branches/$BRANCH" --silent 2>/dev/null; then
+            echo "Branch $BRANCH was not pushed (no changes)."; exit 0
+          fi
+          ahead=$(gh api "repos/$REPO/compare/$DEFAULT_BRANCH...$BRANCH" --jq .ahead_by)
+          if [ "$ahead" -eq 0 ]; then
+            echo "Branch $BRANCH has no new commits."; exit 0
+          fi
+          existing=$(gh pr list -R "$REPO" --state open --limit 100 --json number,headRefName \
+            --jq "[.[] | select(.headRefName == \"$BRANCH\" or (.headRefName | startswith(\"claude/issue-$NUMBER-\")))][0].number // empty")
+          if [ -n "$existing" ]; then
+            echo "PR #$existing already exists for issue #$NUMBER; not opening another."; exit 0
+          fi
+
+          title=$(gh issue view "$NUMBER" -R "$REPO" --json title --jq .title)
+          summary=$(printf '%s' "${RESULT:-}" | jq -r '.summary // ""' 2>/dev/null || true)
+          {
+            echo "Closes #$NUMBER"
+            echo
+            echo "Implemented by Claude from issue #$NUMBER. Claude Code Review and Codex review this PR;"
+            echo "actionable findings are corrected automatically for up to 3 rounds."
+            echo "**This PR is never merged automatically** — a human must review and merge it."
+            if [ -n "$summary" ]; then echo; echo "### Summary"; echo; echo "$summary"; fi
+          } > pr.md
+          if ! pr_url=$(gh pr create -R "$REPO" --base "$DEFAULT_BRANCH" --head "$BRANCH" \
+                --title "$title (#$NUMBER)" --body-file pr.md --label "$AUTO_LABEL" 2>err.txt); then
+            cat err.txt
+            gh issue comment "$NUMBER" -R "$REPO" --body "Claude pushed \`$BRANCH\`, but the workflow could not open a pull request. Enable *Settings → Actions → General → Allow GitHub Actions to create and approve pull requests*, or open it manually."
+            exit 1
+          fi
+          pr_number=${pr_url##*/}
+          echo "Opened $pr_url"
+          # PRs opened with GITHUB_TOKEN do not trigger workflows, so start the
+          # reviews explicitly.
+          gh workflow run claude-code-review.yml -R "$REPO" --ref "$DEFAULT_BRANCH" -f pr_number="$pr_number"
+          gh pr comment "$pr_number" -R "$REPO" --body "@codex review"
