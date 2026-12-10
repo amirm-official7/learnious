@@ -74,7 +74,8 @@ files.each do |f|
   # An unquoted " #" starts a YAML comment and silently cuts the value short.
   text.each_line.with_index do |l, n|
     next if l.strip.start_with?("#")
-    if l =~ /^\s*[\w-]+:\s+[^"'"'"'|>\s].*\s#.*\$\{\{/
+    # A " #" before an expression, or inside one (before its closing braces).
+    if l =~ /^\s*[\w-]+:\s+[^"'"'"'|>\s].*\s#.*(\$\{\{|\}\})/
       errors << "#{name}:#{n + 1}: unquoted \" #\" truncates this value; quote it"
     end
   end
@@ -118,3 +119,5 @@ bash .github/scripts/test-claude-usage.sh
 bash .github/scripts/test-workflow-steps.sh
 bash -n .github/scripts/request-codex-review.sh
 bash .github/scripts/test-codex-request.sh
+bash -n .github/scripts/open-pipeline-pr.sh
+bash .github/scripts/test-pr-create.sh

@@ -299,9 +299,57 @@ early_exit_audit() {
     end' "$@" 2>&1 || echo "early-exit audit crashed"
 }
 check "no grep -q/-m, head or sed q after a pipe in pipeline code" "" \
-  "$(early_exit_audit "$WF"/*.yml "$HERE/claude-usage.sh" "$HERE/request-codex-review.sh")"
+  "$(early_exit_audit "$WF"/*.yml "$HERE/claude-usage.sh" "$HERE/request-codex-review.sh" "$HERE/open-pipeline-pr.sh")"
 check "the audit detects the pattern" "x.sh:1: gh api x | grep -qF y" \
   "$(printf 'gh api x | grep -qF y\n' > "$TMP/x.sh"; early_exit_audit "$TMP/x.sh")"
+
+echo "== claude.yml: ambiguous PR creation (run 48600637243)"
+INCIDENT="pull request create failed: GraphQL: Something went wrong while executing your query on 2026-12-10T17:05:42Z."
+issue_run() {  # set up issue #11 whose Claude branch has one new commit
+  reset_mock
+  export IS_PR=false NUMBER=11 BRANCH=claude/issue-11-20261210-1704 DEFAULT_BRANCH=main RESUME=false USAGE_RETRY=false \
+    RESULT='{"needs_clarification":false,"question":"","summary":"Added a fixture."}' \
+    RUNNER_TEMP="$TMP/rt.$RANDOM" PIPELINE_SLEEP=true PR_SETTLE="1 1" PR_CREATE_BACKOFF="1 1 1"
+  mkdir -p "$RUNNER_TEMP"; cp "$HERE/open-pipeline-pr.sh" "$RUNNER_TEMP/"   # the load step does this on GitHub
+  fx repos/o/r/branches/claude/issue-11-20261210-1704 '{"name":"x"}'
+  fx repos/o/r/compare/main...claude/issue-11-20261210-1704 '{"ahead_by":1}'
+  printf '{"title":"Integration test"}' > "$MOCK/issue_11.json"
+}
+issue_comment_count() { jq length "$MOCK/api/repos__o__r__issues__11__comments.json" 2>/dev/null || echo 0; }
+
+issue_run; printf 'ghost:%s\n' "$INCIDENT" > "$MOCK/pr_create_script"
+run_step "$CLAUDE" claude "Ask for clarification, or open the pull request"
+check "GitHub errors after creating the PR: the step succeeds" 0 "$RC"
+check "the created PR is used, not a new one" "12:1" "$(output codex_pr):$(grep -c '^pr create [0-9]' "$MOCK/calls.log")"
+check "Claude Code Review is dispatched once" 1 "$(grep -c '^dispatch claude-code-review.yml.*pr_number=12' "$MOCK/calls.log" || true)"
+check "Codex is requested (codex_pr set) " 12 "$(output codex_pr)"
+check "no failure comment on the issue" 0 "$(issue_comment_count)"
+check "outcome reported" recovered "$(output pr_outcome)"
+
+issue_run
+run_step "$CLAUDE" claude "Ask for clarification, or open the pull request"
+check "normal creation still dispatches both reviewers" "0:12:1" "$RC:$(output codex_pr):$(grep -c '^dispatch claude-code-review.yml' "$MOCK/calls.log")"
+
+issue_run; echo '[{"number":10,"headRefName":"claude/issue-11-20261210-1600","baseRefName":"main","state":"OPEN"}]' > "$MOCK/pr_list.json"
+run_step "$CLAUDE" claude "Ask for clarification, or open the pull request"
+check "existing PR for the issue: no PR, no review requests" "0::0:0" "$RC:$(output codex_pr):$(grep -c '^pr create' "$MOCK/calls.log" || true):$(grep -c '^dispatch' "$MOCK/calls.log" || true)"
+
+issue_run; printf 'fail:HTTP 503\nfail:HTTP 503\nfail:HTTP 503\nfail:HTTP 503\nfail:HTTP 503\n' > "$MOCK/pr_create_script"
+run_step "$CLAUDE" claude "Ask for clarification, or open the pull request"
+check "no PR after bounded retries: the step fails, no review requests" "1::0" "$RC:$(output codex_pr):$(grep -c '^dispatch' "$MOCK/calls.log" || true)"
+check "and the issue gets one accurate comment" "1:yes" "$(issue_comment_count):$(jq -r '.[0].body' "$MOCK/api/repos__o__r__issues__11__comments.json" | grep -q 'kept failing' && echo yes || echo no)"
+
+issue_run; printf 'fail:HTTP 404: workflow not found\n' > "$MOCK/dispatch_script"
+run_step "$CLAUDE" claude "Ask for clarification, or open the pull request"
+check "Claude review cannot start: step fails, but Codex is still requested" "1:12" "$RC:$(output codex_pr)"
+
+check "the Codex step still runs after a failed post step" yes \
+  "$(ruby -ryaml -e 's = YAML.load_file(ARGV[0])["jobs"]["claude"]["steps"].find { |x| x["name"] == "Request Codex review" }; puts s["if"].include?("!cancelled()") ? "yes" : "no"' "$CLAUDE")"
+check "claude.yml loads open-pipeline-pr.sh from the workflow's commit" yes \
+  "$(grep -q 'for f in claude-usage.sh request-codex-review.sh open-pipeline-pr.sh; do' "$CLAUDE" && echo yes || echo no)"
+check "dispatched review runs are named after their PR (dispatch dedupe)" yes \
+  "$(ruby -ryaml -e 'puts YAML.load_file(ARGV[0])["run-name"].to_s.include?(%q(Claude Code Review of PR #{0})) ? "yes" : "no"' "$WF/claude-code-review.yml")"
+check "the script matches that run-name" yes "$(grep -q 'REVIEW_TITLE_PREFIX="Claude Code Review of PR #"' "$HERE/open-pipeline-pr.sh" && echo yes || echo no)"
 
 echo "== static regressions"
 check "issue titles count as @claude mentions (Codex)" yes "$(ruby -ryaml -e 'y=YAML.load_file(ARGV[0]); s=y["jobs"]["route"]["steps"].find{|x| x["id"]=="decide"}; puts s["env"]["COMMENT_BODY"].include?("github.event.issue.title") ? "yes" : "no"' "$CLAUDE")"

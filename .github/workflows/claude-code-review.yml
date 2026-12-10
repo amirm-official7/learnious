@@ -1,4 +1,7 @@
 name: Claude Code Review
+# Dispatched runs are named after their PR, so the pipeline can tell whether a
+# dispatch that returned an error actually started (open-pipeline-pr.sh).
+run-name: "${{ github.event_name == 'workflow_dispatch' && format('Claude Code Review of PR #{0}', inputs.pr_number) || github.event.pull_request.title }}"
 
 # Reviews pull requests and, for pipeline PRs (claude/* branches), hands the
 # findings to claude-autofix.yml. Pipeline PRs are opened and updated with

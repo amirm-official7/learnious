@@ -9,6 +9,14 @@
 # Identity follows GH_TOKEN: $MOCK_CODEX_TOKEN acts as user "jj" (OWNER), any
 # other token as github-actions[bot]. `gh api user` answers 401 unless the token
 # is $MOCK_CODEX_TOKEN. MOCK_CODEX_CANNOT_COMMENT=1 makes jj's comments fail.
+# `gh pr create` and `gh workflow run` follow scripts, one line per call
+# ($MOCK/pr_create_script, $MOCK/dispatch_script; default ok):
+#   ok            succeed
+#   ghost:<msg>   do it, then fail with <msg> (GitHub's ambiguous error)
+#   fail:<msg>    fail with <msg>, nothing happens
+# Like GitHub, a second open PR for the same head and base is refused. A created
+# PR is hidden from `gh pr list` for the next $MOCK_PR_LIST_LAG lists (API lag).
+# Dispatched review runs are recorded in the claude-code-review.yml runs fixture.
 set -euo pipefail
 log() { printf '%s\n' "$*" >> "$MOCK/calls.log"; }
 fixture() { local p=${1%%\?*}; echo "$MOCK/api/${p//\//__}.json"; }
@@ -41,13 +49,61 @@ edit_labels() {
   for l in "${rems[@]+"${rems[@]}"}"; do log "unlabel $1 $l"; jq --arg l "$l" '.labels |= map(select(.name != $l))' "$f" > "$f.tmp" && mv "$f.tmp" "$f"; done
   for l in "${adds[@]+"${adds[@]}"}"; do log "label $1 $l"; jq --arg l "$l" '.labels += [{name: $l}]' "$f" > "$f.tmp" && mv "$f.tmp" "$f"; done
 }
+next_line() {  # pop the next line of script $1 (default ok)
+  local f="$MOCK/$1" l
+  if [ -s "$f" ]; then l=$(head -n 1 "$f"); tail -n +2 "$f" > "$f.tmp" && mv "$f.tmp" "$f"; echo "$l"; else echo ok; fi
+}
+flag() { local i; for ((i = 0; i < ${#args[@]}; i++)); do [ "${args[$i]}" = "$1" ] && { echo "${args[$((i + 1))]}"; return; }; done; }
+pr_create() {
+  local step head base n list; step=$(next_line pr_create_script)
+  [ "${step%%:*}" = fail ] && { log "pr create failed"; echo "${step#fail:}" >&2; exit 1; }
+  head=$(flag --head); base=$(flag --base); list="$MOCK/pr_list.json"; [ -f "$list" ] || echo '[]' > "$list"
+  if jq -e --arg h "$head" --arg b "$base" 'any(.[]; .headRefName == $h and .baseRefName == $b and .state == "OPEN")' "$list" >/dev/null \
+     || { [ -f "$MOCK/created.json" ] && jq -e --arg h "$head" 'any(.[]; .headRefName == $h)' "$MOCK/created.json" >/dev/null; }; then
+    log "pr create refused"; echo "pull request create failed: GraphQL: A pull request already exists for o:$head. (createPullRequest)" >&2; exit 1
+  fi
+  n=$(cat "$MOCK/next_pr" 2>/dev/null || echo 12); echo $((n + 1)) > "$MOCK/next_pr"
+  local labels='[]' l; l=$(flag --label)
+  [ -n "$l" ] && [ "${step%%:*}" = ok ] && labels=$(jq -n --arg l "$l" '[{name: $l}]')
+  jq -n --argjson n "$n" --arg h "$head" --arg b "$base" --argjson l "$labels" \
+    '{number: $n, headRefName: $h, baseRefName: $b, state: "OPEN", labels: $l, url: "https://github.com/o/r/pull/\($n)"}' > "$MOCK/pr_$n.json"
+  [ -f "$MOCK/created.json" ] || echo '[]' > "$MOCK/created.json"
+  jq --slurpfile p "$MOCK/pr_$n.json" '. + $p' "$MOCK/created.json" > "$MOCK/c.tmp" && mv "$MOCK/c.tmp" "$MOCK/created.json"
+  echo "${MOCK_PR_LIST_LAG:-0}" > "$MOCK/list_lag"
+  log "pr create $n"
+  [ "${step%%:*}" = ghost ] && { echo "${step#ghost:}" >&2; exit 1; }
+  echo "https://github.com/o/r/pull/$n"; exit 0
+}
+pr_list() {
+  local list="$MOCK/pr_list.json" lag; [ -f "$list" ] || echo '[]' > "$list"
+  lag=$(cat "$MOCK/list_lag" 2>/dev/null || echo 0)
+  if [ -f "$MOCK/created.json" ] && [ "$lag" -le 0 ]; then
+    jq -s 'add' "$list" "$MOCK/created.json" > "$list.tmp" && mv "$list.tmp" "$list"; rm -f "$MOCK/created.json"
+  elif [ "$lag" -gt 0 ]; then echo $((lag - 1)) > "$MOCK/list_lag"; fi
+  log "pr list"
+  out < "$list"
+}
+dispatch() {
+  local step pr runs; step=$(next_line dispatch_script)
+  [ "${step%%:*}" = fail ] && { log "dispatch failed"; echo "${step#fail:}" >&2; exit 1; }
+  log "dispatch ${*}"
+  pr=$(printf '%s\n' "$@" | sed -n 's/^pr_number=//p')
+  runs=$(fixture "repos/$repo/actions/workflows/claude-code-review.yml/runs")
+  [ -f "$runs" ] || echo '{"workflow_runs":[]}' > "$runs"
+  [ -n "$pr" ] && jq --arg t "Claude Code Review of PR #$pr" --arg c "$(date -u +%Y-%m-%dT%H:%M:%SZ)" \
+    '.workflow_runs = [{display_title: $t, created_at: $c}] + .workflow_runs' "$runs" > "$runs.tmp" && mv "$runs.tmp" "$runs"
+  [ "${step%%:*}" = ghost ] && { echo "${step#ghost:}" >&2; exit 1; }
+  exit 0
+}
 case "${1:-} ${2:-}" in
   "label create") exit 0 ;;
-  "workflow run") log "dispatch ${*:3}"; exit 0 ;;
+  "workflow run") dispatch "${@:3}" ;;
+  "pr create") pr_create ;;
   "issue comment"|"pr comment") add_comment "$3"; exit 0 ;;
   "issue edit"|"pr edit") edit_labels "$3"; exit 0 ;;
   "pr view") out < "$MOCK/pr_$3.json"; exit 0 ;;
-  "pr list") if [ -f "$MOCK/pr_list.json" ]; then out < "$MOCK/pr_list.json"; else echo '[]' | out; fi; exit 0 ;;
+  "issue view") out < "$MOCK/issue_$3.json"; exit 0 ;;
+  "pr list") pr_list; exit 0 ;;
 esac
 if [ "${1:-} ${2:-}" = "api user" ]; then
   if is_codex; then echo '{"login":"jj"}' | out; exit 0; fi

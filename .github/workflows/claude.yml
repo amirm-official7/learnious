@@ -176,7 +176,7 @@ jobs:
     steps:
       - name: Load pipeline scripts (from this workflow's commit)
         run: |
-          for f in claude-usage.sh request-codex-review.sh; do
+          for f in claude-usage.sh request-codex-review.sh open-pipeline-pr.sh; do
             gh api "repos/$REPO/contents/.github/scripts/$f?ref=$GITHUB_WORKFLOW_SHA" --jq .content \
               | base64 -d > "$RUNNER_TEMP/$f"
             chmod +x "$RUNNER_TEMP/$f"
@@ -405,12 +405,6 @@ jobs:
           if [ "$ahead" -eq 0 ]; then
             echo "Branch $BRANCH has no new commits."; exit 0
           fi
-          existing=$(gh pr list -R "$REPO" --state open --limit 100 --json number,headRefName \
-            --jq "[.[] | select(.headRefName == \"$BRANCH\" or (.headRefName | startswith(\"claude/issue-$NUMBER-\")))][0].number // empty")
-          if [ -n "$existing" ]; then
-            echo "PR #$existing already exists for issue #$NUMBER; not opening another."; exit 0
-          fi
-
           title=$(gh issue view "$NUMBER" -R "$REPO" --json title --jq .title)
           summary=$(printf '%s' "${RESULT:-}" | jq -r '.summary // ""' 2>/dev/null || true)
           {
@@ -421,18 +415,25 @@ jobs:
             echo "**This PR is never merged automatically** — a human must review and merge it."
             if [ -n "$summary" ]; then echo; echo "### Summary"; echo; echo "$summary"; fi
           } > pr.md
-          if ! pr_url=$(gh pr create -R "$REPO" --base "$DEFAULT_BRANCH" --head "$BRANCH" \
-                --title "$title (#$NUMBER)" --body-file pr.md --label "$AUTO_LABEL" 2>err.txt); then
-            cat err.txt
-            gh issue comment "$NUMBER" -R "$REPO" --body "Claude pushed \`$BRANCH\`, but the workflow could not open a pull request. Enable *Settings → Actions → General → Allow GitHub Actions to create and approve pull requests*, or open it manually."
-            exit 1
-          fi
-          pr_number=${pr_url##*/}
-          echo "Opened $pr_url"
+          # Opens exactly one PR. If GitHub answers with an error, it checks whether
+          # the PR was created anyway, retries transient errors with bounded
+          # backoff, and exits 1 (with the reason on the issue) only when no PR
+          # exists. An existing PR for the issue is never duplicated.
+          TITLE="$title (#$NUMBER)" BODY_FILE=pr.md GITHUB_OUTPUT="$RUNNER_TEMP/pr.out" \
+            RUN_URL="$GITHUB_SERVER_URL/$REPO/actions/runs/$GITHUB_RUN_ID" \
+            "$RUNNER_TEMP/open-pipeline-pr.sh" open
+          outcome=$(sed -n 's/^pr_outcome=//p' "$RUNNER_TEMP/pr.out")
+          pr_number=$(sed -n 's/^pr_number=//p' "$RUNNER_TEMP/pr.out")
+          echo "pr_outcome=$outcome" >> "$GITHUB_OUTPUT"
+          case "$outcome" in
+            created|recovered) ;;
+            *) exit 0 ;;  # an existing PR is reviewed by the run that opened it
+          esac
           # PRs opened with GITHUB_TOKEN do not trigger workflows, so start the
-          # reviews explicitly.
-          gh workflow run claude-code-review.yml -R "$REPO" --ref "$DEFAULT_BRANCH" -f pr_number="$pr_number"
-          echo "codex_pr=$pr_number" >> "$GITHUB_OUTPUT"  # requested by the next step
+          # reviews explicitly. Codex first: the next step requests it even if
+          # starting the Claude review fails here.
+          echo "codex_pr=$pr_number" >> "$GITHUB_OUTPUT"
+          "$RUNNER_TEMP/open-pipeline-pr.sh" dispatch-review "$pr_number"
 
       # The only step that receives CODEX_REVIEW_TOKEN. It runs one script from
       # this workflow's commit, after Claude has finished; the token is never in
