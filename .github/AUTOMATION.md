@@ -38,8 +38,12 @@ All Claude runs use the existing `CLAUDE_CODE_OAUTH_TOKEN` secret (your Claude s
 - **No merge or deploy:** no workflow merges, and Claude cannot run `gh pr merge`, `gh release`,
   `gh workflow` or force-push.
 - **Clarification:** Claude asks on the issue (or the PR if it has no issue) and waits. Reply in a comment
-  there; no `@claude` needed. If a reply seems to be ignored, comment again: a queued run can be replaced
+  there; no `@claude` needed. Before a PR exists, the reply starts a resume run on the issue; once a PR
+  exists, it goes to that PR. The waiting label is removed only after Claude has handled the reply, so a
+  failed run keeps waiting. If a reply seems to be ignored, comment again: a queued run can be replaced
   by a newer one.
+- **Queued requests:** if a second request on an issue waits while the first run opens a PR, it is handed
+  to that PR once it gets its turn, instead of being implemented again on a new branch.
 
 ## One-time setup (outside this PR)
 
@@ -49,11 +53,14 @@ All Claude runs use the existing `CLAUDE_CODE_OAUTH_TOKEN` secret (your Claude s
    in Codex settings. The pipeline also comments `@codex review`; Codex may ignore mentions from bots, in
    which case only the automatic review on PR creation runs.
 3. **Recommended:** protect `main` with a required human review.
-4. If the bot logins differ, set repository variables `CLAUDE_BOT_LOGIN` (default `claude[bot]`) and
-   `CODEX_BOT_LOGIN` (default `chatgpt-codex-connector[bot]`).
+4. If the Codex bot login differs, set the repository variable `CODEX_BOT_LOGIN`
+   (default `chatgpt-codex-connector[bot]`).
 
 ## Limitations
 
-- Findings are counted from inline review comments on the PR's current commit. A review with only a summary
-  and no inline comments does not start a correction round.
+- Findings are counted from inline review comments on the PR's current commit: Claude Code Review's
+  (posted by `github-actions[bot]` with a `claude-code-review-finding` marker) and Codex's. Claude reviews
+  read-only and returns findings as structured output; the workflow posts them, because the action's own
+  inline-comment tool is not available in dispatched runs. A finding GitHub will not attach to a file is
+  listed in the summary comment only and does not start a correction round.
 - Workflow changes only take effect after they are merged to `main`.

@@ -40,9 +40,10 @@ env:
   MAX_ROUNDS: 3
   AWAITING_LABEL: "claude:awaiting-clarification"
   NEEDS_HUMAN_LABEL: "claude:needs-human"
-  # Logins of the reviewers whose inline comments count as findings.
-  # Override with repository variables if they differ.
-  CLAUDE_BOT: ${{ vars.CLAUDE_BOT_LOGIN || 'claude[bot]' }}
+  # Findings are inline comments on the PR's current commit from:
+  #  - claude-code-review.yml, posted by github-actions[bot] with FINDING_MARKER
+  #  - the Codex bot (override its login with the CODEX_BOT_LOGIN variable)
+  FINDING_MARKER: "<!-- claude-code-review-finding -->"
   CODEX_BOT: ${{ vars.CODEX_BOT_LOGIN || 'chatgpt-codex-connector[bot]' }}
 
 jobs:
@@ -128,7 +129,7 @@ jobs:
 
           # Findings = top-level inline comments by the reviewers on the current commit.
           findings=$(gh api --paginate "repos/$REPO/pulls/$PR_NUMBER/comments?per_page=100" \
-            --jq "[.[] | select(.commit_id == \"$head_sha\" and .in_reply_to_id == null and (.user.login == \"$CLAUDE_BOT\" or .user.login == \"$CODEX_BOT\"))] | length" \
+            --jq "[.[] | select(.commit_id == \"$head_sha\" and .in_reply_to_id == null and ((.user.login == \"github-actions[bot]\" and (.body | contains(\"$FINDING_MARKER\"))) or .user.login == \"$CODEX_BOT\"))] | length" \
             | awk '{s+=$1} END {print s+0}')
           [ "$findings" -gt 0 ] || stop "No findings on $head_sha."
 
@@ -191,7 +192,7 @@ jobs:
             echo
             echo "## Review findings on the current commit ($HEAD_SHA)"
             gh api --paginate "repos/$REPO/pulls/$PR_NUMBER/comments?per_page=100" \
-              --jq ".[] | select(.commit_id == \"$HEAD_SHA\" and .in_reply_to_id == null and (.user.login == \"$CLAUDE_BOT\" or .user.login == \"$CODEX_BOT\")) | \"\n### \(.user.login) on \(.path):\(.line // .original_line)\n\(.body)\""
+              --jq ".[] | select(.commit_id == \"$HEAD_SHA\" and .in_reply_to_id == null and ((.user.login == \"github-actions[bot]\" and (.body | contains(\"$FINDING_MARKER\"))) or .user.login == \"$CODEX_BOT\")) | \"\n### \(.user.login) on \(.path):\(.line // .original_line)\n\(.body)\""
             echo
             echo "## Codex review summaries"
             gh api --paginate "repos/$REPO/pulls/$PR_NUMBER/reviews?per_page=100" \
