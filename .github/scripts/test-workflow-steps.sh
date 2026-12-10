@@ -394,7 +394,7 @@ early_exit_audit() {
     end' "$@" 2>&1 || echo "early-exit audit crashed"
 }
 check "no grep -q/-m, head or sed q after a pipe in pipeline code" "" \
-  "$(early_exit_audit "$WF"/*.yml "$HERE/claude-usage.sh" "$HERE/request-codex-review.sh" "$HERE/open-pipeline-pr.sh")"
+  "$(early_exit_audit "$WF"/*.yml "$HERE/claude-usage.sh" "$HERE/request-codex-review.sh" "$HERE/open-pipeline-pr.sh" "$HERE/correction-progress.sh")"
 check "the audit detects the pattern" "x.sh:1: gh api x | grep -qF y" \
   "$(printf 'gh api x | grep -qF y\n' > "$TMP/x.sh"; early_exit_audit "$TMP/x.sh")"
 
@@ -445,9 +445,6 @@ check "claude.yml loads open-pipeline-pr.sh from the workflow's commit" yes \
 check "dispatched review runs are named after their PR (dispatch dedupe)" yes \
   "$(ruby -ryaml -e 'puts YAML.load_file(ARGV[0])["run-name"].to_s.include?(%q(Claude Code Review of PR #{0})) ? "yes" : "no"' "$WF/claude-code-review.yml")"
 check "the script matches that run-name" yes "$(grep -q 'REVIEW_TITLE_PREFIX="Claude Code Review of PR #"' "$HERE/open-pipeline-pr.sh" && echo yes || echo no)"
-  "$(early_exit_audit "$WF"/*.yml "$HERE/claude-usage.sh" "$HERE/request-codex-review.sh" "$HERE/correction-progress.sh")"
-check "the audit detects the pattern" "x.sh:1: gh api x | grep -qF y" \
-  "$(printf 'gh api x | grep -qF y\n' > "$TMP/x.sh"; early_exit_audit "$TMP/x.sh")"
 
 echo "== review findings on 1cfe704/89445d2/6143e44 (PR #14)"
 # 1. Commit filtering: the context shows exactly what the gate counted.
