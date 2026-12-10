@@ -71,12 +71,15 @@ cmd_assess() {
       | unique;
     def prep: map(. + {t: (.body | toks)});
     def same($a; $b):
-      $a.path == $b.path and ($a.t | length) > 0 and ($b.t | length) > 0 and
-      ([$a.t[] | select(IN($b.t[]))] | length) as $i
-      | ([($a.t | length), ($b.t | length)] | min) as $small
       # Same file, and half of all their words or 60% of the shorter one'"'"'s words in
       # common: rewordings of one finding match, different findings rarely do.
-      | ($i / (($a.t + $b.t) | unique | length)) >= 0.5 or ($small >= 4 and $i / $small >= 0.6);
+      # (if/else, not "and ... as $x": jq versions disagree on that precedence.)
+      if $a.path != $b.path or ($a.t | length) == 0 or ($b.t | length) == 0 then false
+      else
+        ([$a.t[] | select(IN($b.t[]))] | length) as $i
+        | ([($a.t | length), ($b.t | length)] | min) as $small
+        | (($i / (($a.t + $b.t) | unique | length)) >= 0.5) or ($small >= 4 and ($i / $small) >= 0.6)
+      end;
     def unmatched($xs; $ys): [$xs[] | . as $x | select(any($ys[]; same($x; .)) | not)];
 
     .head_sha as $head | .state as $state
