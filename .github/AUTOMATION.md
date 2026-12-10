@@ -118,6 +118,12 @@ round finishes the same round. An interrupted review runs again.
   never reports back within 3 hours, it is dispatched again at most twice. Either way the item gets
   `claude:needs-human`.
 - Only the latest pause on an issue or PR is resumed.
+- If a later run finishes the paused work, for example a person's `@claude`, the recovery is retired.
+  The labels are cleared and the state is recorded as `retired`, so reviews are no longer skipped and
+  the scheduler does not replay it. A run retires only a paused task it covers. An implementation
+  retires an implementation. A PR follow-up and a correction retire each other. A review is retired
+  only by another review. Failed runs retire nothing. A finished scheduler retry records its state as
+  `ended`.
 
 **Never paid, never a different model.** No workflow passes an API key, a `--model`, a
 `--fallback-model` or a `fallbackModel` setting, and `validate-pipeline.sh` enforces this. The

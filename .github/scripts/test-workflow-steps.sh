@@ -228,6 +228,17 @@ check "without a PR, the implementation runs" false "$(output relay)"
 check "reviews do not depend on the action's inline-comment tool" no "$(grep -q 'mcp__github_inline_comment' "$REVIEW" && echo yes || echo no)"
 check "findings are posted by a workflow step with the finding marker" yes "$(ruby -ryaml -e 'y=YAML.load_file(ARGV[0]); s=y["jobs"]["claude-review"]["steps"].find{|x| x["name"]=="Post findings as inline review comments"}; puts(s && s["run"].include?("claude-code-review-finding") ? "yes" : "no")' "$REVIEW")"
 
+echo "== recovery is settled before reviews are requested (Codex, 953cbca)"
+order() {  # FILE JOB -> yes if the pause/outcome step runs before every step that dispatches a review
+  ruby -ryaml -e '
+    st = YAML.load_file(ARGV[0])["jobs"][ARGV[1]]["steps"]
+    fin = st.index { |x| x["name"] == "Usage-limit pause or outcome report" }
+    rev = st.each_index.select { |i| st[i]["run"].to_s.include?("claude-code-review.yml") }
+    puts(fin && !rev.empty? && rev.all? { |i| i > fin } ? "yes" : "no")' "$1" "$2"
+}
+check "claude.yml clears a retired pause before requesting a review" yes "$(order "$CLAUDE" claude)"
+check "claude-autofix.yml clears a retired pause before requesting a review" yes "$(order "$AUTOFIX" fix)"
+
 echo "== static regressions"
 check "issue titles count as @claude mentions (Codex)" yes "$(ruby -ryaml -e 'y=YAML.load_file(ARGV[0]); s=y["jobs"]["route"]["steps"].find{|x| x["id"]=="decide"}; puts s["env"]["COMMENT_BODY"].include?("github.event.issue.title") ? "yes" : "no"' "$CLAUDE")"
 check "review TASK keeps the PR number (YAML ' #' truncation)" yes "$(ruby -ryaml -e 'y=YAML.load_file(ARGV[0]); s=y["jobs"]["claude-review"]["steps"].find{|x| x["name"]=="Usage-limit pause or outcome report"}; puts s["env"]["TASK"].include?("PR #${{") ? "yes" : "no"' "$REVIEW")"

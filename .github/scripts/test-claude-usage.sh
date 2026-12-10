@@ -265,5 +265,62 @@ ANCHOR=41 USAGE_RETRY=false CLASSIFICATION=$(classify "[$ok_result]" success) "$
 ANCHOR=41 USAGE_RETRY=false CLASSIFICATION=$("$SCRIPT" classify "" success) "$SCRIPT" finish >/dev/null
 check "plain success and skipped runs post nothing" "$before" "$(jq length "$MOCK/comments_41.json" 2>/dev/null || echo 0)"
 
+# Regression (Codex, 953cbca): a later successful run that finishes the paused
+# work retires the recovery, so reviews are not skipped and nothing is replayed.
+pause_as() {  # anchor kind workflow
+  : > "$MOCK/calls.log"
+  ANCHOR=$1 KIND=$2 WORKFLOW=$3 INPUTS="{\"pr_number\":\"$1\"}" USAGE_RETRY=false TASK="task on #$1" \
+    CLASSIFICATION=$LIMIT "$SCRIPT" finish >/dev/null
+}
+succeed_as() {  # anchor kind [category]
+  local c; c=$(classify "[$ok_result]" success)
+  [ "${3:-success}" = error ] && c=$(classify '[{"type":"result","subtype":"error_max_turns","is_error":true}]')
+  ANCHOR=$1 KIND=$2 WORKFLOW=x INPUTS='{}' USAGE_RETRY=false TASK="@claude request on PR #$1" CLASSIFICATION=$c "$SCRIPT" finish >/dev/null
+}
+status_of() { field .status "$(state_of "$1")"; }
+
+: > "$MOCK/labels"   # isolate from earlier tests (no other task holds the resume slot)
+pause_as 50 pr_followup claude-autofix.yml
+succeed_as 50 pr_followup
+check "human continuation retires the paused follow-up" "no:no" "$(has_label 50 claude:paused-usage-limit):$(has_label 50 claude:resuming)"
+check "recovery state recorded as retired" retired "$(status_of 50)"
+: > "$MOCK/calls.log"; FORCE_NUMBER=50 "$SCRIPT" tick >/dev/null
+check "scheduler does not replay the completed request" 0 "$(grep -c '^dispatch' "$MOCK/calls.log" || true)"
+
+pause_as 51 autofix claude-autofix.yml
+succeed_as 51 pr_followup
+check "a human @claude on the PR also retires a paused correction" retired "$(status_of 51)"
+
+pause_as 52 pr_followup claude-autofix.yml
+FORCE_NUMBER=52 "$SCRIPT" tick >/dev/null   # dispatched: now resuming
+succeed_as 52 autofix
+check "a resuming task is retired too, so it is not re-dispatched as stale" "retired:no" "$(status_of 52):$(has_label 52 claude:resuming)"
+
+pause_as 53 implement claude.yml
+succeed_as 53 implement
+check "a later implementation run retires the paused implementation" retired "$(status_of 53)"
+
+pause_as 54 review claude-code-review.yml
+succeed_as 54 pr_followup
+check "unrelated kind: a paused review stays paused" "paused:yes" "$(status_of 54):$(has_label 54 claude:paused-usage-limit)"
+succeed_as 54 review
+check "a newer review retires the paused review" retired "$(status_of 54)"
+
+pause_as 55 pr_followup claude-autofix.yml
+succeed_as 55 pr_followup error
+check "a failed continuation does not retire the pause" "paused:yes" "$(status_of 55):$(has_label 55 claude:paused-usage-limit)"
+
+pause_as 56 pr_followup claude-autofix.yml
+succeed_as 57 pr_followup
+check "success elsewhere does not touch this pause" paused "$(status_of 56)"
+
+pause_as 58 pr_followup claude-autofix.yml
+FORCE_NUMBER=58 "$SCRIPT" tick >/dev/null
+USAGE_RETRY=true ANCHOR=58 KIND=pr_followup WORKFLOW=x INPUTS='{}' TASK=t CLASSIFICATION=$(classify "[$ok_result]" success) "$SCRIPT" finish >/dev/null
+check "a finished scheduler retry records its recovery as ended" ended "$(status_of 58)"
+n=$(jq length "$MOCK/comments_58.json")
+succeed_as 58 pr_followup
+check "a later success then posts no retirement" "$n" "$(jq length "$MOCK/comments_58.json")"
+
 echo "== $pass passed, $fail failed"
 [ "$fail" -eq 0 ]

@@ -158,6 +158,21 @@ limits_text() {
          else [.limits[] | "\(.type)" + (if .resets_at then " (resets \(.resets_at | strftime("%Y-%m-%d %H:%M UTC")))" else " (no reset time)" end)] | join(", ") end' <<<"$1"
 }
 
+# covers SUCCEEDED_KIND PAUSED_KIND: does a successful run of the first kind
+# complete the paused task of the second kind on the same issue/PR?
+#   implement   <- implement                (the issue's implementation)
+#   pr_followup <- pr_followup, autofix     (both carry out requests on the PR)
+#   autofix     <- autofix, pr_followup
+#   review      <- review                   (a newer review supersedes it)
+covers() {
+  case "$2" in
+    implement) [ "$1" = implement ] ;;
+    pr_followup|autofix) [ "$1" = pr_followup ] || [ "$1" = autofix ] ;;
+    review) [ "$1" = review ] ;;
+    *) return 1 ;;
+  esac
+}
+
 # ------------------------------------------------------------------ finish
 # Env: REPO GH_TOKEN ANCHOR KIND WORKFLOW INPUTS(JSON) BRANCH CLASSIFICATION(JSON)
 #      USAGE_RETRY CHECKPOINT_SHA RUN_URL TASK
@@ -224,30 +239,44 @@ The task continues from where it stopped once the scheduler's next check (every 
     return 0
   fi
 
-  # Not a usage limit. A resumed task has reported back, whatever the outcome.
-  if [ "${USAGE_RETRY:-false}" = "true" ]; then set_labels "$ANCHOR" "" "$PAUSED_LABEL" "$RESUMING_LABEL"; fi
-  local detail; detail=$(jq -r '.detail // ""' <<<"$CLASSIFICATION")
+  # Not a usage limit.
+  local detail msg="" prev
+  detail=$(jq -r '.detail // ""' <<<"$CLASSIFICATION")
   case "$category" in
     success)
-      if [ "${USAGE_RETRY:-false}" = "true" ]; then
-        gh issue comment "$ANCHOR" -R "$REPO" --body "**Resumed after the usage limit and finished:** $TASK. [Run]($RUN_URL)" >/dev/null
-      fi
-      ;;
+      [ "${USAGE_RETRY:-false}" = "true" ] && msg="**Resumed after the usage limit and finished:** $TASK. [Run]($RUN_URL)" ;;
     skipped)
       echo "::notice::Claude did not run (the action skipped itself, for example because this PR changes the workflow file)."
-      if [ "${USAGE_RETRY:-false}" = "true" ]; then
-        gh issue comment "$ANCHOR" -R "$REPO" --body "Resume after the usage limit did not start Claude (the action skipped the run): $TASK. Mention @claude to continue. [Run]($RUN_URL)" >/dev/null
-      fi
-      ;;
+      [ "${USAGE_RETRY:-false}" = "true" ] && msg="Resume after the usage limit did not start Claude (the action skipped the run): $TASK. Mention @claude to continue. [Run]($RUN_URL)" ;;
     auth)
-      gh issue comment "$ANCHOR" -R "$REPO" --body "**Claude authentication failed** ($detail): $TASK. This is not a usage limit and will not be retried. Check the \`CLAUDE_CODE_OAUTH_TOKEN\` secret (\`claude setup-token\`), then mention @claude. [Run]($RUN_URL)" >/dev/null ;;
+      msg="**Claude authentication failed** ($detail): $TASK. This is not a usage limit and will not be retried. Check the \`CLAUDE_CODE_OAUTH_TOKEN\` secret (\`claude setup-token\`), then mention @claude. [Run]($RUN_URL)" ;;
     billing)
-      gh issue comment "$ANCHOR" -R "$REPO" --body "**Claude reported a billing or usage-credit problem** ($detail): $TASK. It will not be retried, and the pipeline never enables paid usage. [Run]($RUN_URL)" >/dev/null ;;
+      msg="**Claude reported a billing or usage-credit problem** ($detail): $TASK. It will not be retried, and the pipeline never enables paid usage. [Run]($RUN_URL)" ;;
     infrastructure)
-      gh issue comment "$ANCHOR" -R "$REPO" --body "**Infrastructure error** (${detail:-setup failed}): $TASK. This is not a usage limit and will not be retried automatically. Re-run the workflow or mention @claude. [Run]($RUN_URL)" >/dev/null ;;
+      msg="**Infrastructure error** (${detail:-setup failed}): $TASK. This is not a usage limit and will not be retried automatically. Re-run the workflow or mention @claude. [Run]($RUN_URL)" ;;
     error)
-      gh issue comment "$ANCHOR" -R "$REPO" --body "**Claude run failed** (${detail:-error}): $TASK. This is not a usage limit and will not be retried automatically. [Run]($RUN_URL)" >/dev/null ;;
+      msg="**Claude run failed** (${detail:-error}): $TASK. This is not a usage limit and will not be retried automatically. [Run]($RUN_URL)" ;;
   esac
+
+  prev=$(latest_state "$ANCHOR")
+  if [ "${USAGE_RETRY:-false}" = "true" ]; then
+    # The resumed task has reported back, whatever the outcome: end its
+    # recovery, recording that in the state so nothing acts on it again.
+    set_labels "$ANCHOR" "" "$PAUSED_LABEL" "$RESUMING_LABEL"
+    if [ -n "$prev" ]; then
+      post_state "$ANCHOR" "$(jq --argjson t "$(now)" '.status = "ended" | .ended_at = $t' <<<"$prev")" "${msg:-Resumed task reported back: $TASK. [Run]($RUN_URL)}"
+      msg=""
+    fi
+  elif [ "$category" = "success" ] && [ -n "$prev" ] && covers "$KIND" "$(jq -r .kind <<<"$prev")" \
+       && jq -e '.status == "paused" or .status == "resuming"' <<<"$prev" >/dev/null; then
+    # A later run (for example a person's @claude) finished the paused work.
+    # Retire the recovery so reviews are no longer skipped and the scheduler
+    # does not replay completed work.
+    set_labels "$ANCHOR" "" "$PAUSED_LABEL" "$RESUMING_LABEL"
+    post_state "$ANCHOR" "$(jq --argjson t "$(now)" --arg by "$TASK" '.status = "retired" | .retired_at = $t | .retired_by = $by' <<<"$prev")" \
+      "**Usage-limit recovery retired:** $TASK finished, so the paused $(jq -r .task <<<"$prev") will not be resumed. [Run]($RUN_URL)"
+  fi
+  if [ -n "$msg" ]; then gh issue comment "$ANCHOR" -R "$REPO" --body "$msg" >/dev/null; fi
   # Reporting succeeded. The workflow decides separately whether the run failed.
   return 0
 }
