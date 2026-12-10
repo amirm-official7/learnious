@@ -116,3 +116,5 @@ end
 bash -n .github/scripts/claude-usage.sh
 bash .github/scripts/test-claude-usage.sh
 bash .github/scripts/test-workflow-steps.sh
+bash -n .github/scripts/request-codex-review.sh
+bash .github/scripts/test-codex-request.sh

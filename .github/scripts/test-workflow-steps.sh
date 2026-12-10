@@ -128,7 +128,8 @@ reset_mock; export PR_NUMBER=7 MODE=review ROUND=2 FINDINGS=2 FINDINGS_SHA=aaa I
 printf '{"headRefOid":"bbb"}' > "$MOCK/pr_7.json"   # checkpoint bbb, no new commit
 run_step "$AUTOFIX" fix "$REPORT"
 check "resumed round with only checkpoint work requests a review" 1 "$(grep -c '^dispatch claude-code-review.yml' "$MOCK/calls.log" || true)"
-check "and asks Codex again" yes "$(jq -r '.[].body' "$MOCK/api/repos__o__r__issues__7__comments.json" | grep -qx '@codex review' && echo yes || echo no)"
+check "and asks Codex again (via the token step)" 7 "$(output codex_pr)"
+check "the report step itself posts no @codex comment" no "$(jq -r '.[].body' "$MOCK/api/repos__o__r__issues__7__comments.json" 2>/dev/null | grep -q '@codex' && echo yes || echo no)"
 reset_mock; export HEAD_SHA=bbb BASE_SHA=bbb
 printf '{"headRefOid":"bbb"}' > "$MOCK/pr_7.json"
 run_step "$AUTOFIX" fix "$REPORT"
@@ -238,6 +239,44 @@ order() {  # FILE JOB -> yes if the pause/outcome step runs before every step th
 }
 check "claude.yml clears a retired pause before requesting a review" yes "$(order "$CLAUDE" claude)"
 check "claude-autofix.yml clears a retired pause before requesting a review" yes "$(order "$AUTOFIX" fix)"
+
+echo "== CODEX_REVIEW_TOKEN is confined to the request steps"
+token_audit() {  # prints one line per problem
+  ruby -ryaml -e '
+    ARGV.each do |f|
+      y = YAML.load_file(f); n = File.basename(f)
+      puts "#{n}: token in workflow env" if y["env"].to_s.include?("CODEX_REVIEW_TOKEN")
+      y["jobs"].each do |jn, j|
+        puts "#{n} #{jn}: token in job env" if j["env"].to_s.include?("CODEX_REVIEW_TOKEN")
+        (j["steps"] || []).each do |st|
+          uses = st.to_s.include?("secrets.CODEX_REVIEW_TOKEN")
+          if st["name"] == "Request Codex review"
+            puts "#{n} #{jn}: request step must run only the script" unless st["run"].to_s.strip == %q("$RUNNER_TEMP/request-codex-review.sh")
+            puts "#{n} #{jn}: request step must not fail the job" unless st["continue-on-error"] == true
+            sid = st["if"].to_s[/steps\.([\w-]+)\.outputs\.codex_pr/, 1]
+            src = (j["steps"] || []).find { |x| x["id"] == sid }
+            puts "#{n} #{jn}: request step does not follow a step that sets codex_pr" unless src && src["run"].to_s.include?("codex_pr=")
+          elsif uses
+            puts "#{n} #{jn}: token used outside a request step (#{st["name"] || st["uses"]})"
+          end
+        end
+      end
+    end' "$@" 2>&1 || echo "token audit crashed"   # a crash must fail the check, not pass it
+}
+check "token only in dedicated request steps; never in Claude steps or env" "" "$(token_audit "$WF"/*.yml)"
+check "no workflow posts @codex review directly" "" "$(grep -l -- '--body "@codex review"' "$WF"/*.yml 2>/dev/null)"
+check "both review-requesting workflows have a request step" 2 "$(grep -l 'name: Request Codex review' "$WF"/claude.yml "$WF"/claude-autofix.yml | wc -l | tr -d ' ')"
+check "request comments never start a Claude run" yes "$(ruby -ryaml -e 'puts YAML.load_file(ARGV[0])["jobs"]["route"]["if"].include?("!contains(github.event.comment.body, '"'"'<!-- claude-pipeline:codex-request'"'"')") ? "yes" : "no"' "$CLAUDE")"
+
+reset_mock; export IS_PR=true NUMBER=7 HEAD_BEFORE=aaa DEFAULT_BRANCH=main BRANCH=claude/issue-3-x RESULT='{"needs_clarification":false,"question":"","summary":""}'
+printf '{"headRefOid":"bbb","headRefName":"claude/issue-3-x"}' > "$MOCK/pr_7.json"
+run_step "$CLAUDE" claude "Ask for clarification, or open the pull request"
+check "PR follow-up with new commits requests Codex via the token step" 7 "$(output codex_pr)"
+check "and still dispatches Claude Code Review" 1 "$(grep -c '^dispatch claude-code-review.yml' "$MOCK/calls.log" || true)"
+reset_mock; export HEAD_BEFORE=bbb
+printf '{"headRefOid":"bbb","headRefName":"claude/issue-3-x"}' > "$MOCK/pr_7.json"
+run_step "$CLAUDE" claude "Ask for clarification, or open the pull request"
+check "no new commits: no Codex request" "" "$(output codex_pr)"
 
 echo "== static regressions"
 check "issue titles count as @claude mentions (Codex)" yes "$(ruby -ryaml -e 'y=YAML.load_file(ARGV[0]); s=y["jobs"]["route"]["steps"].find{|x| x["id"]=="decide"}; puts s["env"]["COMMENT_BODY"].include?("github.event.issue.title") ? "yes" : "no"' "$CLAUDE")"

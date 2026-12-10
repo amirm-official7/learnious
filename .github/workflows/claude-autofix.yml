@@ -253,11 +253,13 @@ jobs:
       BASE_SHA: ${{ inputs.base_sha || needs.gate.outputs.head_sha }}
       DEFAULT_BRANCH: ${{ github.event.repository.default_branch }}
     steps:
-      - name: Load usage-recovery script (from this workflow's commit)
+      - name: Load pipeline scripts (from this workflow's commit)
         run: |
-          gh api "repos/$REPO/contents/.github/scripts/claude-usage.sh?ref=$GITHUB_WORKFLOW_SHA" --jq .content \
-            | base64 -d > "$RUNNER_TEMP/claude-usage.sh"
-          chmod +x "$RUNNER_TEMP/claude-usage.sh"
+          for f in claude-usage.sh request-codex-review.sh; do
+            gh api "repos/$REPO/contents/.github/scripts/$f?ref=$GITHUB_WORKFLOW_SHA" --jq .content \
+              | base64 -d > "$RUNNER_TEMP/$f"
+            chmod +x "$RUNNER_TEMP/$f"
+          done
 
       - name: Checkout pipeline branch
         uses: actions/checkout@v4
@@ -392,6 +394,7 @@ jobs:
           "$RUNNER_TEMP/claude-usage.sh" finish
 
       - name: Report, ask for clarification, or request the next review
+        id: report
         if: always() && steps.classify.outputs.category == 'success'
         env:
           RESULT: ${{ steps.claude.outputs.structured_output }}
@@ -444,8 +447,22 @@ jobs:
           # reviewed even if the resumed run adds no further commit.
           if [ "$after" != "$BASE_SHA" ]; then
             gh workflow run claude-code-review.yml -R "$REPO" --ref "$DEFAULT_BRANCH" -f pr_number="$PR_NUMBER"
-            gh pr comment "$PR_NUMBER" -R "$REPO" --body "@codex review"
+            echo "codex_pr=$PR_NUMBER" >> "$GITHUB_OUTPUT"  # requested by the next step
           fi
+
+      # The only step that receives CODEX_REVIEW_TOKEN. It runs one script from
+      # this workflow's commit, after Claude has finished; the token is never in
+      # Claude's environment, job env or the log. A missing or invalid token is
+      # reported (annotation, summary, PR comment) without failing the pipeline.
+      - name: Request Codex review
+        if: ${{ !cancelled() && steps.report.outputs.codex_pr != '' }}
+        continue-on-error: true
+        env:
+          CODEX_REVIEW_TOKEN: ${{ secrets.CODEX_REVIEW_TOKEN }}
+          PR_NUMBER: ${{ steps.report.outputs.codex_pr }}
+          CODEX_BOT: ${{ vars.CODEX_BOT_LOGIN || 'chatgpt-codex-connector[bot]' }}
+          RUN_URL: ${{ github.server_url }}/${{ github.repository }}/actions/runs/${{ github.run_id }}
+        run: '"$RUNNER_TEMP/request-codex-review.sh"'
 
       # Usage limits pause the task and leave the job green; every other failure
       # (authentication, infrastructure, programming) stays a visible failure.

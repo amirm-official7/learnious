@@ -6,6 +6,9 @@
 #   $MOCK/calls.log                      writes: comments, labels, dispatches
 # Comments posted with `gh issue|pr comment` are appended to the fixture for
 # repos/<repo>/issues/<n>/comments, so later reads see them.
+# Identity follows GH_TOKEN: $MOCK_CODEX_TOKEN acts as user "jj" (OWNER), any
+# other token as github-actions[bot]. `gh api user` answers 401 unless the token
+# is $MOCK_CODEX_TOKEN. MOCK_CODEX_CANNOT_COMMENT=1 makes jj's comments fail.
 set -euo pipefail
 log() { printf '%s\n' "$*" >> "$MOCK/calls.log"; }
 fixture() { local p=${1%%\?*}; echo "$MOCK/api/${p//\//__}.json"; }
@@ -21,11 +24,16 @@ for ((i = 0; i < ${#args[@]}; i++)); do
   esac
 done
 out() { if [ -n "$jqexpr" ]; then jq -r "$jqexpr"; else cat; fi; }
+is_codex() { [ -n "${MOCK_CODEX_TOKEN:-}" ] && [ "${GH_TOKEN:-}" = "$MOCK_CODEX_TOKEN" ]; }
 add_comment() {
-  local f; f=$(fixture "repos/$repo/issues/$1/comments"); [ -f "$f" ] || echo '[]' > "$f"
+  local f login=github-actions[bot] assoc=NONE; f=$(fixture "repos/$repo/issues/$1/comments"); [ -f "$f" ] || echo '[]' > "$f"
+  if is_codex; then
+    [ "${MOCK_CODEX_CANNOT_COMMENT:-0}" = 1 ] && { echo "HTTP 403: Resource not accessible by personal access token" >&2; exit 1; }
+    login=jj; assoc=OWNER
+  fi
   [ -n "$bodyfile" ] && body=$(cat "$bodyfile")
-  jq --arg b "$body" '. + [{user: {login: "github-actions[bot]"}, author_association: "NONE", body: $b, created_at: "2026-01-01T00:00:00Z"}]' "$f" > "$f.tmp" && mv "$f.tmp" "$f"
-  log "comment $1"
+  jq --arg b "$body" --arg u "$login" --arg a "$assoc" '. + [{user: {login: $u}, author_association: $a, body: $b, created_at: "2026-01-01T00:00:00Z"}]' "$f" > "$f.tmp" && mv "$f.tmp" "$f"
+  log "comment $1 by $login"
 }
 edit_labels() {
   local f; f=$(fixture "repos/$repo/issues/$1"); [ -f "$f" ] || echo '{"labels":[]}' > "$f"
@@ -41,6 +49,10 @@ case "${1:-} ${2:-}" in
   "pr view") out < "$MOCK/pr_$3.json"; exit 0 ;;
   "pr list") if [ -f "$MOCK/pr_list.json" ]; then out < "$MOCK/pr_list.json"; else echo '[]' | out; fi; exit 0 ;;
 esac
+if [ "${1:-} ${2:-}" = "api user" ]; then
+  if is_codex; then echo '{"login":"jj"}' | out; exit 0; fi
+  echo "HTTP 401: Bad credentials" >&2; exit 1
+fi
 if [ "${1:-}" = "api" ]; then
   path=""; skip=false
   for a in "${args[@]:1}"; do
